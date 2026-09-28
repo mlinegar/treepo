@@ -536,3 +536,13 @@ def test_pre_attached_mix_reports_declared_source_in_canonical_label_cost(tmp_pa
 def test_pre_attached_mix_requires_explicit_exclusive_contract(tmp_path: Path, extra, message) -> None:
     with pytest.raises(ValueError, match=message):
         fit(_pre_attached_config(tmp_path, **extra))
+
+
+def test_cmp_code_convention_official_v4_default() -> None:
+    from treepo.tasks.manifesto.components import normalize_cmp_code
+
+    assert normalize_cmp_code("605.2") == "000"
+    assert normalize_cmp_code("202.2") == "000" and normalize_cmp_code("703_2") == "000"
+    assert normalize_cmp_code("6052") == "605"  # CEE four-digit code folds into its parent
+    assert normalize_cmp_code("605.1") == "605" and normalize_cmp_code(605) == "605"
+    assert normalize_cmp_code("605.2", convention="legacy_truncate") == "605"
