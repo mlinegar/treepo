@@ -214,6 +214,8 @@ def _cost_block(
     label_source = str(mix.get("mix") or "none")
     n_leaf_rows = int(node_supervision.get("n_leaf_rows") or 0)
     n_merge_rows = int(node_supervision.get("n_merge_rows") or 0)
+    pre_attached = label_source == "pre_attached"
+    declared_source = str(mix.get("declared_source") or "") if pre_attached else ""
 
     last = records[-1] if records else None
     n_prediction_rows = len((getattr(last, "extra", None) or {}).get("prediction_rows") or [])
@@ -223,13 +225,16 @@ def _cost_block(
         # Three separate components; blending them into one number is banned.
         "label_cost": {
             "gold_doc_labels_consumed": doc_gold.get("selected_count"),
-            "node_label_source": label_source,
+            "node_label_source": declared_source if pre_attached else label_source,
             "gold_node_labels_consumed": (
-                0 if label_source == "llm_distilled" else n_leaf_rows + n_merge_rows
+                0 if label_source in ("llm_distilled", "pre_attached") else n_leaf_rows + n_merge_rows
             ),
             "distilled_node_labels_consumed": (
                 n_leaf_rows + n_merge_rows if label_source == "llm_distilled" else 0
             ),
+            "pre_attached_node_labels_consumed": (n_leaf_rows + n_merge_rows if pre_attached else 0),
+            **({"pre_attached_provenance": dict(mix.get("declared_provenance") or {})}
+               if pre_attached else {}),
             "n_leaf_rows": n_leaf_rows,
             "n_merge_rows": n_merge_rows,
         },

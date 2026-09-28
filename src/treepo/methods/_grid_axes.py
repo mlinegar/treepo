@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Any, Callable, Mapping, Sequence
 
-LOCAL_LABEL_MIXES: tuple[str, ...] = ("none", "llm_distilled", "gold_fraction")
+LOCAL_LABEL_MIXES: tuple[str, ...] = ("none", "llm_distilled", "gold_fraction", "pre_attached")
 DEFAULT_LOCAL_LABEL_MIX = "none"
 
 # backend_config keys that can carry the cached-teacher node predictor used by
@@ -290,6 +290,35 @@ def resolve_label_mix(
         )
         return provenance
 
+    if mix == "pre_attached":
+        # Provider-neutral contract: the caller attached node targets to the
+        # training trees' metadata under ``node_target_key`` and declares their
+        # provenance. fit consumes that key exclusively (no gold fallback) and
+        # the canonical label cost reports the declared source.
+        key = backend_config.get("node_target_key")
+        if not key:
+            raise ValueError("local_label_mix='pre_attached' requires backend_config['node_target_key']")
+        if backend_config.get("node_target_exclusive") is not True:
+            raise ValueError(
+                "local_label_mix='pre_attached' requires node_target_exclusive=True "
+                "(pre-attached targets must never fall back to gold node labels)"
+            )
+        declared = backend_config.get("node_label_provenance")
+        if not isinstance(declared, Mapping) or not str(declared.get("source") or "").strip():
+            raise ValueError(
+                "local_label_mix='pre_attached' requires backend_config['node_label_provenance'] "
+                "with a non-empty 'source' (e.g. 'teacher', 'mixed')"
+            )
+        provenance.update(
+            {
+                "labels_source": "pre_attached",
+                "node_target_key": str(key),
+                "declared_source": str(declared["source"]),
+                "declared_provenance": _jsonable(declared),
+            }
+        )
+        return provenance
+
     # mix == "llm_distilled"
     predictor = _resolve_node_predictor(backend_config)
     labels_path = axes.distilled_labels_path
@@ -313,6 +342,16 @@ def resolve_label_mix(
             }
         )
     return provenance
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
 
 
 def apply_grid_axes(

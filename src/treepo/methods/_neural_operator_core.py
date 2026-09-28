@@ -23,6 +23,7 @@ build helpers, and delegates the messy work to focused siblings —
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -52,7 +53,14 @@ from treepo.methods._fno_law_state import (
     metadata_law_state_rows,
     metadata_law_state_targets,
 )
-from treepo.methods._fno_loss import per_row_training_loss, training_loss_definition
+from treepo.methods._fno_loss import (
+    SUM_L1,
+    SUMMED_TRAINING_LOSSES,
+    normalize_training_loss,
+    per_row_distribution_loss,
+    per_row_training_loss,
+    training_loss_definition,
+)
 from treepo.methods._fno_models import (
     _SHARED_G_ARCHITECTURE_VERSION,
     _SHARED_G_INPUT_CHANNELS,
@@ -61,6 +69,7 @@ from treepo.methods._fno_models import (
 from treepo.methods._fno_neuralop import _require_torch, _validate_operator_kind
 from treepo.methods._fno_statistic import _NeuralOperatorStatistic
 from treepo.methods._fno_targets import (
+    TargetDistribution,
     _leaf_rollup_weights,
     _node_supervision_targets,
     _target_rows,
@@ -596,6 +605,21 @@ class NeuralOperatorFamily:
                 "n_leaf_rows": int((self._node_supervision_counts or {}).get("n_leaf_rows", 0)),
                 "n_merge_rows": int((self._node_supervision_counts or {}).get("n_merge_rows", 0)),
                 "law_source": self._last_law_source,
+                **(
+                    {
+                        "node_target_partial": True,
+                        "n_observed_by_target": dict(
+                            (self._node_supervision_counts or {}).get("n_observed_by_target") or {}
+                        ),
+                        "partial_coordinate_reduction": (
+                            "sum_observed"
+                            if normalize_training_loss(self.config.training_loss) in SUMMED_TRAINING_LOSSES
+                            else "mean_observed"
+                        ),
+                    }
+                    if bool(getattr(self.config, "node_target_partial", False))
+                    else {}
+                ),
             },
             "objective_executed": self._objective is not None,
             "objective": self._objective.to_dict() if self._objective is not None else None,
@@ -1120,11 +1144,7 @@ class NeuralOperatorFamily:
             chunk_loss = pred.sum() * 0.0
             root_mask = root_observed[cidx].to(device=pred.device, dtype=torch.bool)
             if root_count > 0 and float(self._objective.root_share) > 0.0:
-                root_rows = per_row_training_loss(
-                    pred,
-                    y[cidx],
-                    training_loss=self.config.training_loss,
-                )
+                root_rows = self._root_point_losses(pred, y[cidx])
                 root_num = root_rows[root_mask].sum()
                 chunk_loss = chunk_loss + (
                     float(self._objective.root_share) * root_num / float(root_count)
@@ -1296,11 +1316,7 @@ class NeuralOperatorFamily:
                 )
                 # Numerator contribution: root_w * Σ_tree point loss +
                 # Σ row_w · node loss, over this chunk only.
-                per_root = per_row_training_loss(
-                    pred,
-                    y[cidx],
-                    training_loss=self.config.training_loss,
-                )
+                per_root = self._root_point_losses(pred, y[cidx])
                 chunk_root_mask = root_observed[cidx].to(device=pred.device, dtype=pred.dtype)
                 num = root_w * (per_root * chunk_root_mask).sum()
                 if node_rows is not None:
@@ -1320,11 +1336,7 @@ class NeuralOperatorFamily:
                     )
                 else:
                     pred = self._model(x[cidx], lengths[cidx])
-                per_root = per_row_training_loss(
-                    pred,
-                    y[cidx],
-                    training_loss=self.config.training_loss,
-                )
+                per_root = self._root_point_losses(pred, y[cidx])
                 chunk_root_mask = root_observed[cidx].to(device=pred.device, dtype=pred.dtype)
                 chunk_loss = (per_root * chunk_root_mask).sum() / float(denom or 1.0)
             total += float(chunk_loss.detach().cpu())
@@ -1429,19 +1441,11 @@ class NeuralOperatorFamily:
         total = None
         for i, (trace, (target, mask)) in enumerate(zip(traces, selected)):
             zero = pred[i].sum() * 0.0
-            root_point_loss = per_row_training_loss(
-                pred[i],
-                y[i],
-                training_loss=self.config.training_loss,
-            )
+            root_point_loss = self._root_point_losses(pred[i], y[i])
             n_nodes = int(trace.shape[0])
             leaf_count = (n_nodes + 1) // 2
             preds = read(trace)
-            losses = per_row_training_loss(
-                preds,
-                target.to(dtype=preds.dtype),
-                training_loss=self.config.training_loss,
-            )
+            losses = self._node_point_losses(preds, target.to(dtype=preds.dtype))
             is_leaf = torch.arange(n_nodes, device=losses.device) < leaf_count
             row_w = torch.where(
                 is_leaf,
@@ -1563,10 +1567,32 @@ class NeuralOperatorFamily:
         prepared: list[tuple[Any, Any]] = []
         n_leaf = 0
         n_merge = 0
+        distribution = bool(getattr(self.config, "node_target_distribution", False))
+        if bool(getattr(self.config, "node_target_partial", False)):
+            self._check_node_normalization(rows, width=int(width))
+        support_width = (
+            max(
+                [
+                    len(item.support)
+                    for targets, _observed in rows
+                    for row in targets
+                    for item in row
+                    if isinstance(item, TargetDistribution)
+                ]
+                or [1]
+            )
+            if distribution
+            else 0
+        )
         for targets, observed in rows:
-            target_tensor = torch.tensor(targets, dtype=torch.float32, device=self._device)
-            if self._target_center is not None and self._target_scale is not None:
-                target_tensor = (target_tensor - self._target_center) / self._target_scale
+            if distribution:
+                target_tensor = self._distribution_target_tensor(
+                    targets, observed, width=int(width), support_width=support_width
+                )
+            else:
+                target_tensor = torch.tensor(targets, dtype=torch.float32, device=self._device)
+                if self._target_center is not None and self._target_scale is not None:
+                    target_tensor = (target_tensor - self._target_center) / self._target_scale
             mask_tensor = torch.tensor(observed, dtype=torch.bool, device=self._device)
             prepared.append((target_tensor, mask_tensor))
             leaf_count = (len(observed) + 1) // 2
@@ -1577,6 +1603,24 @@ class NeuralOperatorFamily:
             "n_leaf_rows": int(n_leaf),
             "n_merge_rows": int(n_merge),
         }
+        if bool(getattr(self.config, "node_target_partial", False)):
+            names = tuple(self.config.target_names or ()) or tuple(
+                str(index) for index in range(int(width))
+            )
+            observed_by_target = [0] * int(width)
+            for targets, observed in rows:
+                for row, seen in zip(targets, observed):
+                    if not seen:
+                        continue
+                    for index, item in enumerate(row):
+                        observed_by_target[index] += int(
+                            isinstance(item, TargetDistribution) or math.isfinite(float(item))
+                        )
+            self._node_supervision_counts["node_target_partial"] = True
+            self._node_supervision_counts["node_target_distribution"] = distribution
+            self._node_supervision_counts["n_observed_by_target"] = dict(
+                zip(names, observed_by_target)
+            )
         return prepared
 
     def _node_supervision_rows(
@@ -1628,14 +1672,114 @@ class NeuralOperatorFamily:
         mask = torch.cat(mask_chunks)
         if not bool(mask.any()):
             return None
-        losses = per_row_training_loss(
-            preds,
-            targets,
-            training_loss=self.config.training_loss,
-        )
+        losses = self._node_point_losses(preds, targets)
         depths = torch.cat(depth_chunks)
         is_leaf = torch.cat(leaf_chunks)
         return losses[mask], depths[mask], is_leaf[mask]
+
+    def _check_node_normalization(self, rows: Sequence[Any], *, width: int) -> None:
+        """Refuse degenerate root-derived scales for node-observed coordinates.
+
+        Node targets reuse the root-fitted center/scale. A coordinate that is
+        constant across observed roots (e.g. a presence target that is always
+        1 at the document level) gets the 1e-6 scale floor, which inflates its
+        node residuals by ~1e6. Partial/auxiliary targets should use declared
+        fixed scales (``normalize_targets=False``) instead.
+        """
+
+        scale = self._target_scale
+        if scale is None or not bool(self.config.normalize_targets):
+            return
+        names = tuple(self.config.target_names or ()) or tuple(str(i) for i in range(width))
+        node_observed = [False] * int(width)
+        for targets, observed in rows:
+            for row, seen in zip(targets, observed):
+                if not seen:
+                    continue
+                for index, item in enumerate(row):
+                    if isinstance(item, TargetDistribution) or math.isfinite(float(item)):
+                        node_observed[index] = True
+        degenerate = [
+            names[index]
+            for index in range(int(width))
+            if node_observed[index] and float(scale[index]) <= 1.0e-6 * (1.0 + 1.0e-6)
+        ]
+        if degenerate:
+            raise ValueError(
+                "root-derived target normalization is degenerate (constant across observed "
+                f"roots) for node-supervised coordinates {degenerate}; use declared fixed "
+                "scales with normalize_targets=False"
+            )
+
+    def _root_point_losses(self, predictions: Any, targets: Any) -> Any:
+        """Per-root point loss; partial roots mask unobserved (NaN) coordinates."""
+
+        coord_mask = (
+            self._torch.isfinite(targets)
+            if bool(getattr(self.config, "root_target_partial", False))
+            else None
+        )
+        return per_row_training_loss(
+            predictions,
+            targets,
+            training_loss=self.config.training_loss,
+            coord_mask=coord_mask,
+        )
+
+    def _node_point_losses(self, predictions: Any, targets: Any) -> Any:
+        """Per-node point loss for every node-supervision path.
+
+        Distributional targets (``[..., K, S, 2]`` = support, probs) use the
+        expected configured pointwise loss; partial point targets mask NaN
+        coordinates; otherwise the legacy dense loss.
+        """
+
+        if bool(getattr(self.config, "node_target_distribution", False)):
+            return per_row_distribution_loss(
+                predictions,
+                targets[..., 0],
+                targets[..., 1],
+                training_loss=self.config.training_loss,
+            )
+        coord_mask = (
+            self._torch.isfinite(targets)
+            if bool(getattr(self.config, "node_target_partial", False))
+            else None
+        )
+        return per_row_training_loss(
+            predictions,
+            targets,
+            training_loss=self.config.training_loss,
+            coord_mask=coord_mask,
+        )
+
+    def _distribution_target_tensor(
+        self,
+        targets: Sequence[Sequence[Any]],
+        observed: Sequence[bool],
+        *,
+        width: int,
+        support_width: int,
+    ) -> Any:
+        """``[n_nodes, K, S, 2]`` (normalized support, probs); zero mass = unobserved."""
+
+        center = self._target_center
+        scale = self._target_scale
+        rows: list[list[list[list[float]]]] = []
+        for row, seen in zip(targets, observed):
+            cells: list[list[list[float]]] = []
+            for index in range(int(width)):
+                item = row[index] if seen and index < len(row) else None
+                if isinstance(item, TargetDistribution):
+                    c = float(center[index]) if center is not None else 0.0
+                    k = float(scale[index]) if scale is not None else 1.0
+                    pairs = [[(v - c) / k, p] for v, p in zip(item.support, item.probs)]
+                else:
+                    pairs = []
+                pairs.extend([[0.0, 0.0]] * (int(support_width) - len(pairs)))
+                cells.append(pairs)
+            rows.append(cells)
+        return self._torch.tensor(rows, dtype=self._torch.float32, device=self._device)
 
     def _masked_root_loss(self, predictions: Any, targets: Any, observed: Any) -> tuple[Any, int]:
         """Mean configured root point loss over observed roots, plus its row count."""
@@ -1644,11 +1788,7 @@ class NeuralOperatorFamily:
         count = int(mask.sum().detach().cpu())
         if count <= 0:
             return predictions.sum() * 0.0, 0
-        per_root = per_row_training_loss(
-            predictions,
-            targets,
-            training_loss=self.config.training_loss,
-        )
+        per_root = self._root_point_losses(predictions, targets)
         return per_root[mask].mean(), count
 
     def _root_parameter_dependency_count(

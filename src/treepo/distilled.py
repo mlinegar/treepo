@@ -30,6 +30,8 @@ from typing import Any, Callable, Mapping, Sequence
 __all__ = [
     "DISTILLED_NODE_KEY",
     "DistilledNodeLabels",
+    "NODE_LABEL_SOURCES",
+    "NODE_MASK_REASONS",
     "attach_distilled_labels",
     "attach_predictor_labels",
     "load_teacher_node_rows",
@@ -254,10 +256,27 @@ def attach_predictor_labels(
     returns a scalar (or a mapping with a ``"score"`` entry). Nodes without
     text, and nodes the predictor declines (``None`` / non-finite), stay
     unlabeled.
+
+    Vector contract (multi-dimensional teachers): the predictor may instead
+    return ``{"values": {name: value}, "mask_reasons": {name: reason},
+    "sources": {name: source}}``. A value is ``None`` (unobserved), a finite
+    number, or a full answer distribution ``{"support": [...], "probs": [...]}``
+    (consumed with ``node_target_distribution=True``). The ``values`` mapping
+    is written under ``node_key`` for named ``target_names`` consumption (use
+    ``node_target_partial=True`` when coordinates can be ``None``). Every
+    ``None`` coordinate must carry a reason from :data:`NODE_MASK_REASONS`,
+    written under ``f"{node_key}_mask_reasons"``. Optional ``sources`` must
+    cover every coordinate with a value from :data:`NODE_LABEL_SOURCES`
+    (``"missing"`` exactly for ``None``), written under
+    ``f"{node_key}_sources"``. Non-finite numbers are errors. Scalar and vector
+    outputs cannot be mixed within one attach call.
     """
 
     n_nodes = 0
     n_attached = 0
+    vector_report: dict[str, Any] | None = None
+    saw_scalar = False
+    abstained: list[Any] = []
     for record in records or ():
         for node in _record_nodes(record):
             n_nodes += 1
@@ -265,9 +284,48 @@ def attach_predictor_labels(
             if not text:
                 continue
             raw = predictor(str(text))
+            if raw is None:
+                # Whole-node abstention: neither a scalar nor a vector
+                # observation. In vector mode it is recorded explicitly below
+                # (clearing any stale label); in scalar mode it stays unlabeled.
+                abstained.append(node)
+                continue
+            if isinstance(raw, Mapping) and "values" in raw:
+                if saw_scalar:
+                    raise ValueError("node predictor mixed scalar and vector outputs")
+                values, reasons, sources = _vector_prediction(raw)
+                if vector_report is None:
+                    vector_report = {
+                        "target_names": sorted(values),
+                        "n_observed_by_target": {},
+                        "mask_reason_counts": {},
+                        "source_counts": {},
+                    }
+                if sorted(values) != vector_report["target_names"]:
+                    raise ValueError(
+                        "node predictor returned inconsistent target names: "
+                        f"{sorted(values)!r} vs {vector_report['target_names']!r}"
+                    )
+                _write_vector_label(node, node_key, values, reasons, sources)
+                _count_sources(vector_report, sources)
+                _count_reasons(vector_report, reasons)
+                observed = vector_report["n_observed_by_target"]
+                for name, value in values.items():
+                    observed[name] = observed.get(name, 0) + int(value is not None)
+                if all(value is None for value in values.values()):
+                    vector_report["n_nodes_all_missing"] = (
+                        vector_report.get("n_nodes_all_missing", 0) + 1
+                    )
+                    continue
+                n_attached += 1
+                continue
+            if vector_report is not None:
+                raise ValueError("node predictor mixed scalar and vector outputs")
+            saw_scalar = True
             if isinstance(raw, Mapping):
                 raw = raw.get("score")
             if raw is None:
+                abstained.append(node)
                 continue
             value = float(raw)
             if not math.isfinite(value):
@@ -275,6 +333,14 @@ def attach_predictor_labels(
             meta = _node_metadata(node)
             _write_node_metadata(node, meta, node_key, value)
             n_attached += 1
+    if vector_report is not None:
+        names = list(vector_report["target_names"])
+        for node in abstained:
+            reasons = {name: "teacher_abstain_or_invalid" for name in names}
+            sources = {name: "missing" for name in names}
+            _write_vector_label(node, node_key, {name: None for name in names}, reasons, sources)
+            _count_reasons(vector_report, reasons)
+        vector_report["n_nodes_abstained"] = len(abstained)
     if n_attached == 0:
         raise ValueError(
             "node_oracle_predictor produced no usable node score across "
@@ -288,7 +354,132 @@ def attach_predictor_labels(
         "n_nodes": n_nodes,
         "n_nodes_attached": n_attached,
         "n_nodes_unmatched": n_nodes - n_attached,
+        **({"vector": vector_report} if vector_report is not None else {}),
     }
+
+
+#: Why a coordinate of a vector node label is unobserved. These are distinct
+#: estimands: absent content, a teacher that declined or returned an invalid
+#: answer, and a coordinate that was never asked. None of them is zero, and none
+#: is a neutral position.
+NODE_MASK_REASONS = frozenset({"not_applicable", "teacher_abstain_or_invalid", "not_queried"})
+
+#: Provenance of one (node, task) label. Calibration maps and accuracy claims
+#: attach to a source; a teacher estimate is never reported as a human label.
+#: ``raw_teacher`` is uncalibrated teacher output; ``calibrated_teacher`` is
+#: only for output passed through a versioned calibration map. ``missing`` is
+#: exactly the unobserved case.
+NODE_LABEL_SOURCES = frozenset(
+    {"human", "annotation_derived", "raw_teacher", "calibrated_teacher", "missing"}
+)
+
+
+def _vector_prediction(
+    raw: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
+    values_raw = raw.get("values")
+    if not isinstance(values_raw, Mapping) or not values_raw:
+        raise ValueError("vector node prediction needs a non-empty 'values' mapping")
+    for label, mapping in (("values", values_raw), ("mask_reasons", raw.get("mask_reasons")),
+                           ("sources", raw.get("sources"))):
+        if isinstance(mapping, Mapping) and len({str(key) for key in mapping}) != len(mapping):
+            raise ValueError(f"'{label}' contains keys that collide after string coercion")
+    values: dict[str, Any] = {}
+    for name, value in values_raw.items():
+        if value is None:
+            values[str(name)] = None
+            continue
+        if isinstance(value, Mapping):
+            from treepo.methods._fno_targets import _target_distribution
+
+            dist = _target_distribution(value, name=str(name))
+            values[str(name)] = {"support": list(dist.support), "probs": list(dist.probs)}
+            continue
+        number = _finite_or_none(value)
+        if number is None:
+            raise ValueError(
+                f"vector node prediction coordinate {name!r} must be finite or None, got {value!r}"
+            )
+        values[str(name)] = number
+    reasons_raw = raw.get("mask_reasons") or {}
+    if not isinstance(reasons_raw, Mapping):
+        raise ValueError("'mask_reasons' must be a mapping of coordinate -> reason")
+    reasons = {str(name): str(reason) for name, reason in reasons_raw.items()}
+    for name, reason in reasons.items():
+        if name not in values:
+            raise ValueError(f"mask reason given for undeclared coordinate {name!r}")
+        if values[name] is not None:
+            raise ValueError(f"mask reason given for observed coordinate {name!r}")
+        if reason not in NODE_MASK_REASONS:
+            raise ValueError(
+                f"unknown mask reason {reason!r}; expected one of {sorted(NODE_MASK_REASONS)}"
+            )
+    missing_reason = sorted(name for name, value in values.items() if value is None and name not in reasons)
+    if missing_reason:
+        raise ValueError(f"unobserved coordinates need a mask reason: {missing_reason!r}")
+    sources_raw = raw.get("sources")
+    sources: dict[str, str] = {}
+    if sources_raw is not None:
+        if not isinstance(sources_raw, Mapping):
+            raise ValueError("'sources' must be a mapping of coordinate -> source")
+        sources = {str(name): str(source) for name, source in sources_raw.items()}
+        if set(sources) != set(values):
+            raise ValueError("'sources' must name exactly the coordinates in 'values'")
+        for name, source in sources.items():
+            if source not in NODE_LABEL_SOURCES:
+                raise ValueError(
+                    f"unknown label source {source!r}; expected one of {sorted(NODE_LABEL_SOURCES)}"
+                )
+            if (source == "missing") != (values[name] is None):
+                raise ValueError(
+                    f"coordinate {name!r}: source 'missing' must be used exactly for None values"
+                )
+    return values, reasons, sources
+
+
+def _write_vector_label(
+    node: Any,
+    node_key: str,
+    values: Mapping[str, Any],
+    reasons: Mapping[str, str],
+    sources: Mapping[str, str],
+) -> None:
+    """Replace a node's vector label, reasons, and sources as one unit.
+
+    Always written, including all-missing vectors, so a re-attach can never
+    leave an obsolete observation, reason, or source behind.
+    """
+
+    meta = _node_metadata(node)
+    _write_node_metadata(node, meta, node_key, dict(values))
+    for suffix, payload in (("_mask_reasons", reasons), ("_sources", sources)):
+        key = f"{node_key}{suffix}"
+        if payload:
+            _write_node_metadata(node, meta, key, dict(payload))
+        else:
+            _remove_node_metadata(node, meta, key)
+
+
+def _remove_node_metadata(node: Any, meta: dict[str, Any] | None, key: str) -> None:
+    target = meta
+    if target is None and isinstance(node, dict):
+        inner = node.get("metadata")
+        target = inner if isinstance(inner, dict) else None
+    if target is not None:
+        target.pop(str(key), None)
+
+
+def _count_sources(report: dict[str, Any], sources: Mapping[str, str]) -> None:
+    counts = report["source_counts"]
+    for name, source in sources.items():
+        per_target = counts.setdefault(name, {})
+        per_target[source] = per_target.get(source, 0) + 1
+
+
+def _count_reasons(report: dict[str, Any], reasons: Mapping[str, str]) -> None:
+    counts = report["mask_reason_counts"]
+    for reason in reasons.values():
+        counts[reason] = counts.get(reason, 0) + 1
 
 
 def _row_score(row: Mapping[str, Any], *, dimension: str | None) -> tuple[float | None, str]:

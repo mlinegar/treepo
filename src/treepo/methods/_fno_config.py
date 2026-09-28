@@ -17,6 +17,7 @@ from treepo.common import stable_digest
 from treepo.methods._family_config import dataclass_field_subset
 from treepo.methods._fno_loss import (
     SUM_L1,
+    SUMMED_TRAINING_LOSSES,
     normalize_training_loss,
     training_loss_definition,
 )
@@ -113,6 +114,28 @@ class NeuralOperatorFamilyConfig:
     #: ``score``. The distilled label mix sets this so a cached-teacher cell
     #: never silently trains on gold node labels where the cache has gaps.
     node_target_exclusive: bool = False
+    #: Opt-in partially observed *node* vector targets. With named
+    #: ``target_names``, a node mapping may omit a coordinate or set it to
+    #: ``None``; that coordinate is unobserved (never zero, never neutral) and
+    #: contributes neither loss nor gradient. Explicit NaN/inf is still an
+    #: error. Root targets keep exact cover, and node targets reuse the
+    #: root-derived normalization, so every coordinate must be observed at
+    #: roots. The coordinate reduction follows ``training_loss``: ``sum_l1``
+    #: sums observed coordinates, ``coordinate_mean_mse`` averages them.
+    node_target_partial: bool = False
+    #: Opt-in distributional node targets (requires ``node_target_partial``).
+    #: A named coordinate may carry ``{"support": [...], "probs": [...]}``: the
+    #: teacher's full answer distribution. The node loss is then the expected
+    #: configured pointwise loss under that distribution, whose minimizer is
+    #: the loss's Bayes act under the teacher, for any configured loss and
+    #: with no symmetry assumption. A plain number is a point mass.
+    node_target_distribution: bool = False
+    #: Opt-in partially observed *root* vector targets: a named root mapping may
+    #: omit a coordinate or set it to ``None``. Requires
+    #: ``normalize_targets=False`` (declared, fixed target scales), because
+    #: normalization fitted on sparse root coordinates would be ill-defined;
+    #: no root observation is ever invented to fit a scale.
+    root_target_partial: bool = False
     #: Optional pinned ``doc_id::node_id`` unit ids whose leaf labels may be
     #: consumed (the gold_fraction grid axis); leaves outside the set are
     #: treated as unlabeled. ``None`` consumes every labeled leaf.
@@ -143,6 +166,13 @@ class NeuralOperatorFamilyConfig:
 
     def __post_init__(self) -> None:
         self.training_loss = normalize_training_loss(self.training_loss)
+        if self.node_target_distribution and not self.node_target_partial:
+            raise ValueError("node_target_distribution=True requires node_target_partial=True")
+        if self.root_target_partial and self.normalize_targets:
+            raise ValueError(
+                "root_target_partial=True requires normalize_targets=False: partial roots "
+                "need declared fixed target scales"
+            )
         if not math.isfinite(float(self.learning_rate)) or float(self.learning_rate) < 0.0:
             raise ValueError(f"learning_rate must be finite and >= 0; got {self.learning_rate!r}")
         target_names = tuple(str(value).strip() for value in (self.target_names or ()))
@@ -272,7 +302,9 @@ def _target_schema_payload(config: NeuralOperatorFamilyConfig) -> dict[str, Any]
         ],
         "training_loss": str(config.training_loss),
         "training_loss_definition": training_loss_definition(config.training_loss),
-        "coordinate_reduction": ("sum_not_mean" if str(config.training_loss) == SUM_L1 else "mean"),
+        "coordinate_reduction": (
+            "sum_not_mean" if str(config.training_loss) in SUMMED_TRAINING_LOSSES else "mean"
+        ),
     }
     payload["schema_digest"] = stable_digest(payload)
     return payload

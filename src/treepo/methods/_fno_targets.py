@@ -11,6 +11,8 @@ No torch here — this is pure metadata shaping.
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from treepo.methods._coerce import safe_float as _safe_float
@@ -73,8 +75,11 @@ def _target_rows(
 
 def _target_vector(tree: Any, config: NeuralOperatorFamilyConfig) -> list[float] | None:
     target_names = tuple(config.target_names or ())
+    partial_root = bool(getattr(config, "root_target_partial", False))
     if config.target_vector_key:
-        values = _vector_by_key(tree, config.target_vector_key, target_names=target_names)
+        values = _vector_by_key(
+            tree, config.target_vector_key, target_names=target_names, partial=partial_root
+        )
         if values is None:
             return None
         if config.target_dim is not None and len(values) != int(config.target_dim):
@@ -91,7 +96,7 @@ def _target_vector(tree: Any, config: NeuralOperatorFamilyConfig) -> list[float]
             score = _target_score(tree, config.target_key)
             if score is not None:
                 return [float(score)]
-        values = _root_vector_by_name(tree, target_names)
+        values = _root_vector_by_name(tree, target_names, partial=partial_root)
         if values is None:
             return None
         return values
@@ -108,6 +113,7 @@ def _vector_by_key(
     key: str | None,
     *,
     target_names: Sequence[str] = (),
+    partial: bool = False,
 ) -> list[float] | None:
     if not key:
         return None
@@ -119,6 +125,8 @@ def _vector_by_key(
     if isinstance(value, Mapping):
         if not target_names:
             return None
+        if partial:
+            return _partial_mapping_vector(value, target_names, width=len(target_names))
         return _mapping_vector(value, target_names, source=f"target_vector_key={key!r}")
     scalar = _safe_float(value)
     if len(target_names) == 1 and scalar is not None:
@@ -132,7 +140,9 @@ def _vector_by_key(
     return [float(item) for item in out]  # type: ignore[arg-type]
 
 
-def _root_vector_by_name(tree: Any, target_names: Sequence[str]) -> list[float] | None:
+def _root_vector_by_name(
+    tree: Any, target_names: Sequence[str], *, partial: bool = False
+) -> list[float] | None:
     if isinstance(tree, Mapping):
         value = tree.get("root_label", tree.get("document_score"))
     else:
@@ -142,6 +152,8 @@ def _root_vector_by_name(tree: Any, target_names: Sequence[str]) -> list[float] 
     if value is None:
         return None
     if isinstance(value, Mapping):
+        if partial:
+            return _partial_mapping_vector(value, target_names, width=len(target_names))
         return _mapping_vector(value, target_names, source="root_label")
     if isinstance(value, (str, bytes)):
         return None
@@ -181,6 +193,100 @@ def _mapping_vector(
     if any(item is None for item in out):
         raise ValueError(f"{source} contains a non-finite or non-numeric coordinate")
     return [float(item) for item in out]  # type: ignore[arg-type]
+
+
+def _partial_mapping_vector(
+    value: Mapping[Any, Any],
+    target_names: Sequence[str],
+    *,
+    width: int,
+    distribution: bool = False,
+) -> list[Any] | None:
+    """Named target with unobserved coordinates encoded as NaN.
+
+    A missing key or a ``None`` value is unobserved. Undeclared keys and
+    explicit non-finite numbers are errors, so NaN in the returned vector
+    always means "not observed", never a corrupted label. Returns ``None``
+    when no coordinate is observed (the node is then unobserved).
+
+    With ``distribution=True`` every observed coordinate becomes a
+    :class:`TargetDistribution`; a plain number is a point mass and a mapping
+    ``{"support": [...], "probs": [...]}`` is a full teacher distribution.
+    """
+
+    by_name = {str(key): item for key, item in value.items()}
+    if len(by_name) != len(value):
+        raise ValueError("node target contains keys that collide after string coercion")
+    declared = tuple(str(name) for name in target_names)
+    extra = sorted(set(by_name).difference(declared))
+    if extra:
+        raise ValueError(f"partial node target has undeclared coordinates {extra!r}")
+    if len(declared) != int(width):
+        raise ValueError(
+            f"node target width {len(declared)} does not match model width {int(width)}"
+        )
+    out: list[Any] = []
+    for name in declared:
+        raw = by_name.get(name)
+        if raw is None:
+            out.append(math.nan)
+            continue
+        if distribution:
+            out.append(_target_distribution(raw, name=name))
+            continue
+        if isinstance(raw, Mapping):
+            raise ValueError(
+                f"coordinate {name!r} carries a distribution; set node_target_distribution=True"
+            )
+        number = _safe_float(raw)
+        if number is None or not math.isfinite(number):
+            raise ValueError(
+                f"partial node target coordinate {name!r} must be finite or None, got {raw!r}"
+            )
+        out.append(float(number))
+    observed = any(
+        isinstance(item, TargetDistribution) or math.isfinite(item) for item in out
+    )
+    return out if observed else None
+
+
+@dataclass(frozen=True)
+class TargetDistribution:
+    """One coordinate's target distribution over a finite numeric support."""
+
+    support: tuple[float, ...]
+    probs: tuple[float, ...]
+
+
+def _target_distribution(raw: Any, *, name: str) -> TargetDistribution:
+    if not isinstance(raw, Mapping):
+        number = _safe_float(raw)
+        if number is None or not math.isfinite(number):
+            raise ValueError(
+                f"target coordinate {name!r} must be finite, None, or a distribution; got {raw!r}"
+            )
+        return TargetDistribution(support=(float(number),), probs=(1.0,))
+    extra = sorted(set(map(str, raw)).difference({"support", "probs"}))
+    if extra:
+        raise ValueError(f"distribution for {name!r} has unexpected keys {extra!r}")
+    support = [_safe_float(item) for item in (raw.get("support") or ())]
+    probs = [_safe_float(item) for item in (raw.get("probs") or ())]
+    if not support or len(support) != len(probs):
+        raise ValueError(f"distribution for {name!r} needs equal-length non-empty support/probs")
+    if any(item is None or not math.isfinite(item) for item in support + probs):
+        raise ValueError(f"distribution for {name!r} has non-finite support or probs")
+    if any(item < 0.0 for item in probs):  # type: ignore[operator]
+        raise ValueError(f"distribution for {name!r} has negative probabilities")
+    total = float(sum(probs))  # type: ignore[arg-type]
+    if abs(total - 1.0) > 1.0e-6:
+        raise ValueError(
+            f"distribution for {name!r} must sum to 1 (got {total!r}); keep abstention "
+            "mass out of the stance distribution and record it as a separate target"
+        )
+    return TargetDistribution(
+        support=tuple(float(item) for item in support),  # type: ignore[arg-type]
+        probs=tuple(float(item) for item in probs),  # type: ignore[arg-type]
+    )
 
 
 def _target_score(tree: Any, target_key: str | None) -> float | None:
@@ -370,14 +476,23 @@ def _node_target_value(
         if isinstance(node, Mapping):
             candidates.extend([node.get("label"), node.get("score")])
         candidates.extend([meta.get("score"), meta.get("oracle_score")])
+    partial = bool(getattr(config, "node_target_partial", False))
     for candidate in candidates:
         value = _coerce_node_target(
             candidate,
             width=width,
             target_names=tuple(config.target_names or ()),
+            partial=partial,
+            distribution=bool(getattr(config, "node_target_distribution", False)),
         )
         if value is not None:
             return value
+        if partial and isinstance(candidate, Mapping) and candidate:
+            # An explicit named mapping whose coordinates are all missing is a
+            # declared *unobserved* node (e.g. a teacher abstention). It must
+            # never fall through to a later candidate such as the gold
+            # ``label``/``score`` fallbacks.
+            return None
     return None
 
 
@@ -386,12 +501,18 @@ def _coerce_node_target(
     *,
     width: int,
     target_names: Sequence[str] = (),
-) -> list[float] | None:
+    partial: bool = False,
+    distribution: bool = False,
+) -> list[Any] | None:
     if value is None or isinstance(value, (str, bytes, bool)):
         return None
     if isinstance(value, Mapping):
         if not target_names:
             return None
+        if partial:
+            return _partial_mapping_vector(
+                value, target_names, width=width, distribution=distribution
+            )
         vector = _mapping_vector(value, target_names, source="node target")
         if len(vector) != int(width):
             raise ValueError(
@@ -485,6 +606,7 @@ def _allowed_root_set(config: NeuralOperatorFamilyConfig) -> frozenset[str] | No
 
 
 __all__ = [
+    "TargetDistribution",
     "_leaf_rollup_weights",
     "_node_supervision_targets",
     "_node_target_value",

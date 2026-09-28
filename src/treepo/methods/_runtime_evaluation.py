@@ -30,6 +30,9 @@ def evaluate_splits(
     target_oracle_ids = tuple(getattr(config, "target_oracle_ids", ()) or ())
     target_key = getattr(config, "target_key", None)
     target_vector_key = getattr(config, "target_vector_key", None)
+    # Opt-in partial root truths (``root_target_partial``): unobserved
+    # coordinates are excluded from every metric instead of raising.
+    partial_truth = bool(getattr(config, "root_target_partial", False))
     reporting_target_names, reporting_target_oracle_ids = _reporting_schema(
         reporting_oracle_targets,
         fallback_names=target_names,
@@ -47,6 +50,7 @@ def evaluate_splits(
                 target_vector_key=target_vector_key,
                 reporting_target_names=reporting_target_names,
                 reporting_target_oracle_ids=reporting_target_oracle_ids,
+                partial_truth=partial_truth,
             )
         )
     groups: dict[str, list[int]] = {"all": list(range(len(tree_list)))}
@@ -64,6 +68,7 @@ def evaluate_splits(
             target_key=target_key,
             target_vector_key=target_vector_key,
             reporting_target_names=reporting_target_names,
+            partial_truth=partial_truth,
         )
     return out
 
@@ -78,6 +83,7 @@ def _prediction_rows(
     target_vector_key: str | None = None,
     reporting_target_names: Sequence[str] | None = None,
     reporting_target_oracle_ids: Sequence[str] | None = None,
+    partial_truth: bool = False,
 ) -> list[dict[str, Any]]:
     report_names = tuple(target_names if reporting_target_names is None else reporting_target_names)
     report_oracle_ids = tuple(
@@ -99,6 +105,7 @@ def _prediction_rows(
             target_names=legacy_target_names,
             target_key=target_key,
             target_vector_key=target_vector_key,
+            partial_truth=partial_truth,
         )
         teacher_score = _teacher_root_score(tree, target_names=legacy_target_names)
         expert_score = _expert_root_score(tree, target_names=legacy_target_names)
@@ -131,6 +138,7 @@ def _prediction_rows(
                 target_names=report_names,
                 target_key=target_key,
                 target_vector_key=target_vector_key,
+                partial_truth=partial_truth,
             )
             row.update(
                 {
@@ -160,6 +168,7 @@ def _split_metrics(
     target_key: str | None = None,
     target_vector_key: str | None = None,
     reporting_target_names: Sequence[str] | None = None,
+    partial_truth: bool = False,
 ) -> SplitMetrics:
     report_names = tuple(target_names if reporting_target_names is None else reporting_target_names)
     legacy_target_names = (
@@ -179,6 +188,7 @@ def _split_metrics(
         target_names=report_names,
         target_key=target_key,
         target_vector_key=target_vector_key,
+        partial_truth=partial_truth,
     )
     joint_l1 = _joint_l1_metrics(
         predictions,
@@ -187,6 +197,7 @@ def _split_metrics(
         target_key=target_key,
         target_vector_key=target_vector_key,
         legacy_target_names=legacy_target_names,
+        partial_truth=partial_truth,
     )
     gap = None
     if internal["pearson"] is not None and external["pearson"] is not None:
@@ -230,6 +241,7 @@ def _joint_l1_metrics(
     target_key: str | None,
     target_vector_key: str | None,
     legacy_target_names: Sequence[str],
+    partial_truth: bool = False,
 ) -> dict[str, float | int | None]:
     """Evaluate one native L1 point distance per observed tree.
 
@@ -251,6 +263,7 @@ def _joint_l1_metrics(
                 target_names=target_names,
                 target_key=target_key,
                 target_vector_key=target_vector_key,
+                partial_truth=partial_truth,
             )
         else:
             predicted = _as_float_vector(prediction)
@@ -272,6 +285,11 @@ def _joint_l1_metrics(
                 predicted = [scalar_prediction] if scalar_prediction is not None else None
                 observed = [scalar_target] if scalar_target is not None else None
         if predicted is None or observed is None:
+            continue
+        if partial_truth and any(item is None for item in observed):
+            # Partial truth: the L1 distance over the observed coordinates only.
+            pairs = [(p, t) for p, t in zip(predicted, observed) if t is not None]
+            distances.append(float(sum(abs(float(p) - float(t)) for p, t in pairs)))
             continue
         distances.append(oracle_vector_l1(predicted, observed))
     return {
@@ -358,7 +376,8 @@ def _truth_vector(
     target_names: Sequence[str] = (),
     target_key: str | None = None,
     target_vector_key: str | None = None,
-) -> list[float] | None:
+    partial_truth: bool = False,
+) -> list[Any] | None:
     meta = _metadata(tree)
     if target_names:
         if target_vector_key:
@@ -375,7 +394,9 @@ def _truth_vector(
             value = getattr(tree, "root_label", None)
             if value is None:
                 value = getattr(tree, "document_score", None)
-        return _named_vector(value, target_names, source="joint oracle target")
+        return _named_vector(
+            value, target_names, source="joint oracle target", allow_missing=partial_truth
+        )
     value = getattr(tree, "topic_proportions", None)
     if value is None:
         value = meta.get("topic_proportions")
@@ -389,6 +410,7 @@ def _per_dimension_metrics(
     target_names: Sequence[str] = (),
     target_key: str | None = None,
     target_vector_key: str | None = None,
+    partial_truth: bool = False,
 ) -> dict[str, dict[str, float | None]]:
     if target_names:
         pred_vectors = [
@@ -402,6 +424,7 @@ def _per_dimension_metrics(
             target_names=target_names,
             target_key=target_key,
             target_vector_key=target_vector_key,
+            partial_truth=partial_truth,
         )
         for tree in trees
     ]
@@ -468,7 +491,8 @@ def _named_vector(
     target_names: Sequence[str],
     *,
     source: str,
-) -> list[float] | None:
+    allow_missing: bool = False,
+) -> list[Any] | None:
     if value is None:
         return None
     names = tuple(str(name) for name in target_names)
@@ -478,6 +502,18 @@ def _named_vector(
             raise ValueError(f"{source} contains keys that collide after string coercion")
         actual = set(by_name)
         expected = set(names)
+        if allow_missing:
+            extra = sorted(actual - expected)
+            if extra:
+                raise ValueError(f"{source} has undeclared target names {extra}")
+            partial: list[float | None] = []
+            for name in names:
+                raw = by_name.get(name)
+                number = None if raw is None else _safe_float(raw)
+                if raw is not None and number is None:
+                    raise ValueError(f"{source} coordinate {name!r} must be finite or None")
+                partial.append(number)
+            return partial if any(item is not None for item in partial) else None
         if actual != expected:
             missing = sorted(expected - actual)
             extra = sorted(actual - expected)
