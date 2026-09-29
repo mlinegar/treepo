@@ -129,9 +129,40 @@ def load_labeled_tree_bundle(
                     )
             records.append(_record_from_row(row, dimension=dimension, where=f"{tree_file}:{line_no}"))
 
+    _require_official_cmp_convention(records, tree_file)
     if split is not None:
         records = _filter_by_split(records, split=split, split_ids=split_ids, where=str(tree_file))
     return records
+
+
+#: Bundles whose nodes carry CMP counts must be built under this convention
+#: (the Manifesto Project's official v5->v4 rule: 202.2/605.2/703.2 -> 000).
+REQUIRED_CMP_CODE_CONVENTION = "official_v4"
+
+
+def _require_official_cmp_convention(records: list[TreeRecord], tree_file: Path) -> None:
+    """Refuse CMP-count bundles not stamped with the official convention."""
+
+    has_cmp = any(
+        isinstance(node.metadata, Mapping) and "cmp_counts" in node.metadata
+        for record in records[:1]
+        for node in record.nodes
+    )
+    if not has_cmp:
+        return
+    stamps = []
+    for candidate in (tree_file.parent / "summary.json", tree_file.parent.parent / "manifest.json"):
+        if candidate.is_file():
+            try:
+                stamps.append(json.loads(candidate.read_text(encoding="utf-8")).get("cmp_code_convention"))
+            except (OSError, json.JSONDecodeError):
+                continue
+    if REQUIRED_CMP_CODE_CONVENTION not in stamps:
+        raise BundleFormatError(
+            f"{tree_file}: CMP-count bundle is not stamped cmp_code_convention="
+            f"{REQUIRED_CMP_CODE_CONVENTION!r} (found {stamps!r}); it was built under the legacy "
+            "convention (605.2 -> 605). Regenerate it with the current builder."
+        )
 
 
 def leaf_rollup_report(

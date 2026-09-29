@@ -133,11 +133,10 @@ _RIGHT_SET = frozenset(RILE_RIGHT_CODES)
 _CMP_SET = frozenset(CMP_POLICY_CODES)
 
 
-#: ``official_v4`` (default): the Manifesto Project's v5->v4 rule, under which
-#: the v5 negative sub-codes 202.2 / 605.2 / 703.2 have no v4 category and map
-#: to ``000``; other sub-codes and four-digit CEE codes fold into their parent.
-#: ``legacy_truncate`` reproduces the historical collapse (605.2 -> 605).
-CMP_CODE_CONVENTIONS = ("official_v4", "legacy_truncate")
+#: The Manifesto Project's official v5->v4 rule: the v5 negative sub-codes
+#: 202.2 / 605.2 / 703.2 have no v4 category and map to ``000``; other sub-codes
+#: and four-digit CEE codes fold into their parent. (The former truncation,
+#: 605.2 -> 605, was removed on 2026-09-28; it disagreed with published MPDS RILE.)
 V5_NEGATIVE_UNCODED = ("202.2", "605.2", "703.2")
 
 
@@ -151,14 +150,11 @@ def _is_v5_negative_uncoded(text: str) -> bool:
     return number.is_finite() and number in {Decimal(code) for code in V5_NEGATIVE_UNCODED}
 
 
-def normalize_cmp_code(value: Any, *, convention: str = "official_v4") -> str | None:
+def normalize_cmp_code(value: Any) -> str | None:
     """Return one canonical three-digit CMP code, ``H``, or ``000``."""
 
-    if convention not in CMP_CODE_CONVENTIONS:
-        raise ValueError(f"convention must be one of {CMP_CODE_CONVENTIONS}")
     if (
-        convention == "official_v4"
-        and value is not None
+        value is not None
         and not isinstance(value, (int, bool))
         and _is_v5_negative_uncoded(str(value))
     ):

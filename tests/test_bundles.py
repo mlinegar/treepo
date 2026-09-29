@@ -98,6 +98,7 @@ def test_pinned_split_ids_override_per_tree_metadata(tmp_path: Path) -> None:
     (tmp_path / "split_ids.json").write_text(
         json.dumps({"train": ["doc_b"], "val": [], "test": ["doc_a"]}), encoding="utf-8"
     )
+    (tmp_path / "summary.json").write_text(json.dumps({"cmp_code_convention": "official_v4"}), encoding="utf-8")
     train = load_labeled_tree_bundle(tmp_path, split="train")
     test = load_labeled_tree_bundle(tmp_path, split="test")
     assert [r.doc_id for r in train] == ["doc_b"]
@@ -109,6 +110,7 @@ def test_split_falls_back_to_metadata_when_no_split_ids(tmp_path: Path) -> None:
     (tmp_path / "labeled_trees.jsonl").write_text(
         "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
     )
+    (tmp_path / "summary.json").write_text(json.dumps({"cmp_code_convention": "official_v4"}), encoding="utf-8")
     # No split_ids.json here: loader uses per-tree metadata["split"].
     train = load_labeled_tree_bundle(tmp_path, split="train")
     assert [r.doc_id for r in train] == ["doc_a"]
@@ -190,3 +192,16 @@ def test_real_bundle_round_trips_node_targets() -> None:
     train_ids = {r.doc_id for r in train}
     test_ids = {r.doc_id for r in test}
     assert train_ids.isdisjoint(test_ids)
+
+
+def test_unstamped_cmp_bundle_is_refused(tmp_path: Path) -> None:
+    """CMP-count bundles must be built under the official v5->v4 convention."""
+
+    from treepo.bundles import BundleFormatError
+
+    (tmp_path / "labeled_trees.jsonl").write_text(FIXTURE_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(BundleFormatError, match="official_v4"):
+        load_labeled_tree_bundle(tmp_path)
+    (tmp_path / "summary.json").write_text(json.dumps({"cmp_code_convention": "legacy_truncate"}), encoding="utf-8")
+    with pytest.raises(BundleFormatError, match="legacy"):
+        load_labeled_tree_bundle(tmp_path)

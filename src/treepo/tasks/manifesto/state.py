@@ -268,8 +268,18 @@ def _root_label(tree: Any) -> float | None:
 
 
 def _cmp_domain(code: str) -> str:
-    digits = "".join(ch for ch in str(code) if ch.isdigit())
-    return digits[:1] if digits else ""
+    """Domain digit of a CMP code under the official v5->v4 convention.
+
+    Uncoded ``000`` keeps its historical pseudo-domain ``"0"``; the v5
+    negative sub-codes 202.2/605.2/703.2 are uncoded and so also map to
+    ``"0"`` (previously their parent's domain). Headers have no domain.
+    """
+    from treepo.tasks.manifesto.components import normalize_cmp_code
+
+    normalized = normalize_cmp_code(code)
+    if normalized is None or normalized == "H":
+        return ""
+    return normalized[:1]
 
 
 def _optional_float(value: Any) -> float | None:
