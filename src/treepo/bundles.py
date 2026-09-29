@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from treepo.tree import TreeNode, TreeRecord
 
@@ -33,6 +33,8 @@ __all__ = [
     "KNOWN_TREE_VERSIONS",
     "leaf_rollup_report",
     "load_labeled_tree_bundle",
+    "record_from_tree_row",
+    "register_bundle_reader",
 ]
 
 #: Filenames used by the shared bundle contract.
@@ -100,6 +102,9 @@ def load_labeled_tree_bundle(
         ``metadata`` and topology (parent/child edges, levels) reconstructed.
     """
 
+    for detect, reader in _BUNDLE_READERS:
+        if detect(Path(path)):
+            return reader(path, split=split, dimension=dimension)
     tree_file, split_ids_dirs = _resolve_tree_file(Path(path))
     split_ids = _load_split_ids(split_ids_dirs)
 
@@ -133,6 +138,36 @@ def load_labeled_tree_bundle(
     if split is not None:
         records = _filter_by_split(records, split=split, split_ids=split_ids, where=str(tree_file))
     return records
+
+
+#: Downstream storage formats (e.g. ThinkingTrees' compact columnar Manifesto
+#: bundles) register (detect, reader) pairs here. detect(path) must be a
+#: cheap filesystem check; reader(path, split=, dimension=) must return the
+#: same TreeRecord list this loader would return for the equivalent
+#: labeled_trees.jsonl (and enforce the same CMP-convention gate).
+_BUNDLE_READERS: list[tuple[Callable[[Path], bool], Callable[..., list[TreeRecord]]]] = []
+
+
+def register_bundle_reader(
+    detect: Callable[[Path], bool],
+    reader: Callable[..., list[TreeRecord]],
+) -> None:
+    """Register an alternative on-disk bundle reader (checked before the jsonl path)."""
+
+    if (detect, reader) not in _BUNDLE_READERS:
+        _BUNDLE_READERS.append((detect, reader))
+
+
+def record_from_tree_row(
+    row: Mapping[str, Any], *, dimension: str | None = None, where: str = "<row>"
+) -> TreeRecord:
+    """Convert one LabeledTree.to_dict()-shaped row exactly as the jsonl loader does.
+
+    Public so alternative storage formats can materialize rows lazily and still
+    share this module's single row -> TreeRecord contract.
+    """
+
+    return _record_from_row(row, dimension=dimension, where=where)
 
 
 #: Bundles whose nodes carry CMP counts must be built under this convention

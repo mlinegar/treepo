@@ -205,3 +205,25 @@ def test_unstamped_cmp_bundle_is_refused(tmp_path: Path) -> None:
     (tmp_path / "summary.json").write_text(json.dumps({"cmp_code_convention": "legacy_truncate"}), encoding="utf-8")
     with pytest.raises(BundleFormatError, match="legacy"):
         load_labeled_tree_bundle(tmp_path)
+
+
+def test_registered_bundle_reader_takes_precedence(tmp_path: Path) -> None:
+    from treepo import bundles
+
+    marker = tmp_path / "compact_manifest.json"
+    marker.write_text("{}", encoding="utf-8")
+    seen = {}
+
+    def reader(path, *, split=None, dimension=None):
+        seen["args"] = (Path(path), split, dimension)
+        return ["sentinel"]
+
+    detect = lambda p: (Path(p) / "compact_manifest.json").is_file()  # noqa: E731
+    bundles.register_bundle_reader(detect, reader)
+    try:
+        assert bundles.load_labeled_tree_bundle(tmp_path, split="test", dimension="rile") == ["sentinel"]
+        assert seen["args"] == (tmp_path, "test", "rile")
+        # jsonl bundles without the marker still use the built-in path
+        assert load_labeled_tree_bundle(FIXTURE_DIR)[0].doc_id
+    finally:
+        bundles._BUNDLE_READERS.remove((detect, reader))
