@@ -265,6 +265,10 @@ def compute_first_exit_indicators(
                 f"Node {node.node_id!r} has {len(node.children)} children; "
                 "binary C-Trees support 0 (leaf), 1 (resummary), or 2 (merge) children."
             )
+        if len(set(node.children)) != len(node.children):
+            raise ValueError(
+                f"Node {node.node_id!r} has duplicate child edges {node.children!r}."
+            )
         for cid in node.children:
             if cid not in by_id:
                 raise ValueError(
@@ -439,8 +443,8 @@ def ht_document_failure_total(
 
     rho = np.asarray(inclusion_probs, dtype=float)
     mask = np.asarray(sampled_mask, dtype=bool)
-    if np.any(np.isnan(rho)) or np.any(rho < 0.0) or np.any(rho > 1.0):
-        raise ValueError("inclusion_probs must lie in [0, 1] without NaNs.")
+    if not np.all(np.isfinite(rho)) or np.any(rho < 0.0) or np.any(rho > 1.0):
+        raise ValueError("inclusion_probs must be finite and lie in [0, 1].")
 
     uncovered_mask = rho == 0.0
     if np.any(mask & uncovered_mask):
@@ -452,8 +456,10 @@ def ht_document_failure_total(
     v_arr = np.array(
         [np.nan if v is None else float(v) for v in v_indicators], dtype=float
     )
-    if np.any(np.isnan(v_arr[mask])):
-        raise ValueError("Sampled calls must have non-null observed V_u indicators.")
+    if np.any(np.isinf(v_arr)):
+        raise ValueError("v_indicators must not contain non-finite (+/-inf) values.")
+    if not np.all(np.isfinite(v_arr[mask])):
+        raise ValueError("Sampled calls must have finite non-null observed V_u indicators.")
 
     if np.any(mask):
         sampled_weights = 1.0 / rho[mask]
@@ -557,11 +563,11 @@ def hoeffding_ucl(
     arr = np.asarray(f_hats, dtype=float)
     if arr.ndim != 1 or arr.size < 1:
         raise ValueError("f_hats must be a non-empty 1D sequence.")
-    if np.any(np.isnan(arr)):
-        raise ValueError("f_hats must not contain NaNs.")
-    if kappa <= 0.0:
-        raise ValueError(f"kappa must be positive, got {kappa!r}.")
-    if not (0.0 < alpha < 1.0):
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("f_hats must contain only finite values.")
+    if not math.isfinite(float(kappa)) or float(kappa) <= 0.0:
+        raise ValueError(f"kappa must be finite and positive, got {kappa!r}.")
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
     if np.any(arr < -1e-12) or np.any(arr > kappa + 1e-12):
         raise ValueError(
@@ -583,12 +589,12 @@ def empirical_bernstein_ucl(
     arr = np.asarray(values, dtype=float)
     if arr.ndim != 1 or arr.size < 1:
         raise ValueError("values must be a non-empty 1D sequence.")
-    if np.any(np.isnan(arr)):
-        raise ValueError("values must not contain NaNs.")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("values must contain only finite values.")
     bound = float(upper_bound)
-    if bound <= 0.0:
-        raise ValueError(f"upper_bound must be positive, got {upper_bound!r}.")
-    if not (0.0 < alpha < 1.0):
+    if not math.isfinite(bound) or bound <= 0.0:
+        raise ValueError(f"upper_bound must be finite and positive, got {upper_bound!r}.")
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
     if np.any(arr < -1e-12) or np.any(arr > bound + 1e-12):
         raise ValueError(
@@ -616,12 +622,12 @@ def wsr_betting_ucl(
     arr = np.asarray(values, dtype=float)
     if arr.ndim != 1 or arr.size < 1:
         raise ValueError("values must be a non-empty 1D sequence.")
-    if np.any(np.isnan(arr)):
-        raise ValueError("values must not contain NaNs.")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("values must contain only finite values.")
     bound = float(upper_bound)
-    if bound <= 0.0:
-        raise ValueError(f"upper_bound must be positive, got {upper_bound!r}.")
-    if not (0.0 < alpha < 1.0):
+    if not math.isfinite(bound) or bound <= 0.0:
+        raise ValueError(f"upper_bound must be finite and positive, got {upper_bound!r}.")
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
     if np.any(arr < -1e-12) or np.any(arr > bound + 1e-12):
         raise ValueError(
@@ -653,21 +659,25 @@ def wsr_betting_ucl(
 
     if population_size is not None:
         pop_n = int(population_size)
+        det_hi = min(1.0, (float(np.sum(x)) + float(pop_n - n)) / float(pop_n))
         s_prev = np.concatenate([[0.0], np.cumsum(x[:-1])])
         rem = (pop_n - np.arange(n)).astype(float)
     else:
         pop_n = 0
+        det_hi = 1.0
         s_prev = None
         rem = None
 
     def _log_wealth(m: float) -> float:
-        if m >= 1.0:
+        if m >= det_hi:
             return float("inf")
         if population_size is None:
             lam = etas[:, None] / max(1.0 - m, 1e-15)
             factors = 1.0 + lam * (m - x[None, :])
         else:
             assert s_prev is not None and rem is not None
+            if pop_n * m - float(np.sum(x)) > float(pop_n - n) + 1e-15:
+                return float("inf")
             mu_t = (pop_n * m - s_prev) / rem
             if np.any(mu_t > 1.0 + 1e-15):
                 return float("inf")
@@ -692,9 +702,11 @@ def wsr_betting_ucl(
         return float(mx + math.log(float(np.sum(np.exp(log_prod - mx)))))
 
     lo = float(np.mean(x))
-    hi = 1.0
-    if _log_wealth(1.0 - 1e-12) < thresh:
-        return bound
+    hi = det_hi
+    if hi <= lo + 1e-15:
+        return float(min(bound, hi * bound))
+    if _log_wealth(hi - 1e-12) < thresh:
+        return float(min(bound, hi * bound))
     for _ in range(64):
         mid = 0.5 * (lo + hi)
         if _log_wealth(mid) >= thresh:
@@ -713,11 +725,11 @@ def zero_failure_minimax_floor(
 
     Returns ``F_max * (1 - alpha ** (1 / n))``.
     """
-    if f_max < 0.0:
-        raise ValueError(f"f_max must be non-negative, got {f_max!r}.")
+    if not math.isfinite(float(f_max)) or float(f_max) < 0.0:
+        raise ValueError(f"f_max must be finite and non-negative, got {f_max!r}.")
     if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
         raise ValueError(f"n must be an integer >= 1, got {n!r}.")
-    if not (0.0 < alpha < 1.0):
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
     return float(f_max) * float(1.0 - alpha ** (1.0 / int(n)))
 
@@ -742,13 +754,13 @@ def cross_tree_disagreement_bound(
         raise ValueError("preds_a and preds_b must be 1D sequences of equal length.")
     if a.size < 1:
         raise ValueError("preds_a and preds_b must be non-empty.")
-    if np.any(np.isnan(a)) or np.any(np.isnan(b)):
-        raise ValueError("preds_a and preds_b must not contain NaNs.")
-    if eps < 0.0:
-        raise ValueError(f"eps must be non-negative, got {eps!r}.")
+    if not np.all(np.isfinite(a)) or not np.all(np.isfinite(b)):
+        raise ValueError("preds_a and preds_b must contain only finite values.")
+    if not math.isfinite(float(eps)) or float(eps) < 0.0:
+        raise ValueError(f"eps must be finite and non-negative, got {eps!r}.")
     if n_boot < 1:
         raise ValueError(f"n_boot must be >= 1, got {n_boot!r}.")
-    if not (0.0 < alpha < 1.0):
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
 
     diffs = np.abs(a - b)

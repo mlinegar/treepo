@@ -292,3 +292,81 @@ def test_dsl_subgroup_stratified_and_ols_workflows() -> None:
     ss = gold_sample_size(S_e_sq=0.25, N=235, target_se=0.05, S_y_sq=1.0)
     assert 2 <= ss.n_required <= ss.n_required_t <= 235
     assert ss.labels_saved is not None and ss.labels_saved > 0
+
+
+def test_def09_def10_def11_def13_def14_adversarial_qc_regressions() -> None:
+    # DEF-10: lower-tail norm_ppf and t_ppf avoid (1 - q) cancellation down to 1e-100
+    for q in (5e-9, 1e-12, 1e-16, 1e-20, 1e-100):
+        z = norm_ppf(q)
+        assert math.isfinite(z) and z < 0.0
+    assert norm_ppf(1e-20) == pytest.approx(-9.262340089798409, abs=1e-12)
+    assert t_ppf(1e-12, 7.0) < -50.0 and math.isfinite(t_ppf(1e-12, 7.0))
+    try:
+        from scipy import stats as sp_stats
+    except ImportError:
+        sp_stats = None
+    if sp_stats is not None:
+        for q in (5e-9, 1e-16, 1e-20):
+            assert norm_ppf(q) == pytest.approx(float(sp_stats.norm.ppf(q)), abs=1e-12)
+        for q in (1e-8, 1e-12):
+            assert t_ppf(q, 7.0) == pytest.approx(
+                float(sp_stats.t.ppf(q, df=7.0)), rel=1e-10, abs=1e-10
+            )
+
+    # DEF-11: WSR betting finite-population deterministic ceiling cap
+    assert wsr_betting_ucl([0.0, 0.0, 0.0, 0.0], upper_bound=1.0, population_size=5) <= 0.2 + 1e-12
+    assert wsr_betting_ucl([1.0, 0.0], upper_bound=1.0, population_size=3) <= (2.0 / 3.0) + 1e-12
+    assert wsr_betting_ucl([0.0, 1.0], upper_bound=1.0, population_size=3) <= (2.0 / 3.0) + 1e-12
+
+    # DEF-09: power_tuned_ppi_srswor accepts seed=None and is unbiased on sorted idx with varying seeds
+    rng = np.random.default_rng(123)
+    y_true = np.linspace(0.0, 10.0, 8) ** 2
+    y_hat = y_true + np.array([-1.0, 2.0, -0.5, 1.5, -2.0, 0.5, 1.0, -1.5])
+    # Smoke check seed=None on sorted idx
+    res_none = power_tuned_ppi_srswor(
+        y_hat, y_true[[0, 2, 4, 6]], [0, 2, 4, 6], crossfit=True, n_folds=2, seed=None
+    )
+    assert math.isfinite(res_none.estimate)
+    # Repeated sorted draws with per-draw seed have unbiased mean
+    ests = []
+    for rep in range(400):
+        idx = np.sort(rng.choice(8, size=4, replace=False))
+        r = power_tuned_ppi_srswor(y_hat, y_true[idx], idx, crossfit=True, n_folds=2, seed=rep)
+        ests.append(r.estimate)
+    assert abs(float(np.mean(ests)) - float(np.mean(y_true))) < 0.8
+
+    # DEF-13: non-finite (+/-inf / NaN) inputs rejected loudly across audit & dsl
+    with pytest.raises(ValueError):
+        hoeffding_ucl([0.0, 1.0], kappa=float("inf"))
+    with pytest.raises(ValueError):
+        hoeffding_ucl([0.0, float("inf")], kappa=2.0)
+    with pytest.raises(ValueError):
+        empirical_bernstein_ucl([0.0, 1.0], upper_bound=float("inf"))
+    with pytest.raises(ValueError):
+        wsr_betting_ucl([0.0, 1.0], upper_bound=float("inf"))
+    with pytest.raises(ValueError):
+        zero_failure_minimax_floor(float("inf"), n=10)
+    with pytest.raises(ValueError):
+        cross_tree_disagreement_bound([0.0, float("inf")], [0.0, 1.0], eps=0.5)
+    with pytest.raises(ValueError):
+        ht_document_failure_total([0.0, float("inf")], [True, True], [1.0, 1.0])
+    with pytest.raises(ValueError):
+        difference_estimate_srswor([0.0, 1.0, float("inf"), 2.0], [0.0, 1.0], [0, 1])
+    with pytest.raises(ValueError):
+        allocate_disagreement_strata([0.1, float("inf"), 0.2, 0.3], n_total=4, n_strata=2)
+    with pytest.raises(ValueError):
+        dsl_ols_regression(
+            np.array([[1.0], [2.0], [float("inf")], [4.0]]),
+            [1.0, 2.0, 3.0, 4.0],
+            [1.0, 2.0],
+            [0, 1],
+        )
+
+    # DEF-14: compute_first_exit_indicators rejects duplicate child edges
+    with pytest.raises(ValueError, match="duplicate child"):
+        compute_first_exit_indicators(
+            [
+                CallNode("l0", sufficient=True),
+                CallNode("r", sufficient=True, children=("l0", "l0"), is_root=True),
+            ]
+        )

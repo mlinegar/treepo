@@ -14,6 +14,7 @@ import math
 import threading
 import time
 import warnings
+from dataclasses import asdict
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -82,6 +83,46 @@ class DSPyOptimizerMixin:
             or lm_config.get("use_current_dspy_lm") is True
             or str(lm_config.get("model") or "").strip()
         )
+
+    def _dspy_invoke_with_usage(self, program: Any, call_fn: Any) -> tuple[Any, TokenUsage]:
+        """Run ``call_fn()`` inside ``_dspy_lm_context(program)`` and capture real TokenUsage."""
+
+        needs_dspy = self._dspy_module is not None or (
+            program is not None and (type(program).__module__ or "").startswith("dspy")
+        )
+        if not needs_dspy:
+            lm_config = dict(self.dspy_config.lm_config or {})
+            needs_dspy = bool(
+                lm_config.get("lm") is not None or lm_config.get("current_lm") is not None
+            )
+        dspy_mod = None
+        lm = None
+        if needs_dspy:
+            try:
+                dspy_mod = self._require_dspy()
+                lm = self._dspy_lm(dspy_mod)
+            except ImportError:
+                dspy_mod = None
+                lm = None
+        lm_ctx = (
+            dspy_mod.context(lm=lm)
+            if (dspy_mod is not None and lm is not None and hasattr(dspy_mod, "context"))
+            else nullcontext()
+        )
+        with lm_ctx:
+            if dspy_mod is not None and hasattr(dspy_mod, "track_usage"):
+                with dspy_mod.track_usage() as tracker:
+                    result = call_fn()
+                    usage = _token_usage_from_dspy_tracker(tracker.get_total_tokens())
+                return result, usage
+            hist_before = len(getattr(lm, "history", ()) or ()) if lm is not None else 0
+            result = call_fn()
+            usage = TokenUsage()
+            if lm is not None:
+                history = getattr(lm, "history", None)
+                if isinstance(history, list) and len(history) > hist_before:
+                    usage = _token_usage_from_dspy_history(history[hist_before:])
+            return result, usage
 
     def _dspy_lm_context(self, *programs: Any) -> Any:
         """Enter thread-safe ``dspy.context(lm=...)`` when running native DSPy modules."""
@@ -468,59 +509,123 @@ class DSPyOptimizerMixin:
         section_headers = tuple(policy.section_headers or self.config.section_headers or ())
         refusal_pattern = self.config.meta_refusal_pattern
         enable_refusal = bool(self.config.enable_meta_refusal_guard)
+        max_refusal_retries = max(0, int(self.config.max_refusal_retries))
+        redacted_lm = {
+            k: v
+            for k, v in dict(self.dspy_config.lm_config or {}).items()
+            if k not in {"api_key", "lm", "current_lm"}
+        }
         cfg_digest = tree_config_digest(
             {
                 "family": self.name,
                 "model": self.config.model,
                 "f_sha": f.get("program_sha256") if isinstance(f, Mapping) else None,
                 "g_sha": g.get("program_sha256") if isinstance(g, Mapping) else None,
+                "f_program_state_digest": _program_state_digest(f_program),
+                "g_program_state_digest": _program_state_digest(g_program),
+                "f_signature_instructions": self._dspy_signature_instructions("f"),
+                "g_signature_instructions": self._dspy_signature_instructions("g"),
+                "system_prompt": str(self.config.system_prompt),
+                "prompt_template": str(self.config.prompt_template),
+                "per_target_system_prompts": dict(self.config.per_target_system_prompts or {}),
+                "per_target_prompt_templates": dict(self.config.per_target_prompt_templates or {}),
+                "role_prompt_policy": asdict(policy),
+                "lm_config": redacted_lm,
+                "default_extra_body": dict(self.config.default_extra_body or {}),
+                "temperature": float(self.config.temperature),
+                "max_tokens": int(self.config.max_tokens),
+                "max_completion_tokens": self.dspy_config.max_completion_tokens,
                 "recompression_rounds": recomp_rounds,
                 "sentinel": sentinel,
                 "target_names": list(self._dspy_target_names()),
+                "target_oracle_ids": list(self.dspy_config.target_oracle_ids),
                 "f_readout_mode": self.config.f_readout_mode,
+                "section_headers": list(section_headers),
+                "root_target_partial": bool(self.dspy_config.root_target_partial),
+                "min_score": self.config.min_score,
+                "max_score": self.config.max_score,
+                "target_min": self.dspy_config.target_min,
+                "target_max": self.dspy_config.target_max,
+                "enable_meta_refusal_guard": enable_refusal,
+                "meta_refusal_pattern": refusal_pattern,
+                "max_refusal_retries": max_refusal_retries,
             }
         )
 
         def _run_g_prompt(prompt: str, *, label: str) -> CallExecutionOutcome:
             self._dspy_assert_input_budget(label=label, fields={"prompt": prompt})
             started = time.perf_counter()
+            total_usage = TokenUsage()
+            retries = 0
+            current_prompt = prompt
+            last_state = ""
             try:
-                with self._dspy_lm_context(g_program):
-                    raw = _invoke_program(g_program, prompt=prompt)
-                state = _prediction_state(raw)
-                latency_ms = (time.perf_counter() - started) * 1000.0
-                if not state:
-                    return CallExecutionOutcome(
-                        text="",
-                        usage=TokenUsage(),
-                        latency_ms=latency_ms,
-                        status="g_error",
-                        error=f"empty_g_state:{label}",
+                for attempt in range(max_refusal_retries + 1):
+                    raw, call_usage = self._dspy_invoke_with_usage(
+                        g_program, lambda p=current_prompt: _invoke_program(g_program, prompt=p)
                     )
-                refused = enable_refusal and is_meta_refusal(state, refusal_pattern)
+                    total_usage = _sum_token_usage(total_usage, call_usage)
+                    state = _prediction_state(raw)
+                    last_state = state
+                    if not state:
+                        return CallExecutionOutcome(
+                            text="",
+                            usage=total_usage,
+                            latency_ms=(time.perf_counter() - started) * 1000.0,
+                            meta_refusal_retries=retries,
+                            status="g_error",
+                            error=f"empty_g_state:{label}",
+                        )
+                    refused = enable_refusal and is_meta_refusal(state, refusal_pattern)
+                    if not refused:
+                        return CallExecutionOutcome(
+                            text=state,
+                            usage=total_usage,
+                            latency_ms=(time.perf_counter() - started) * 1000.0,
+                            meta_refusal_detected=False,
+                            meta_refusal_retries=retries,
+                            status="ok",
+                            error=None,
+                        )
+                    if attempt < max_refusal_retries:
+                        retries += 1
+                        self._on_refusal_retry(1)
+                        current_prompt = f"{prompt}\n\n{policy.refusal_correction_prompt}"
+                        self._dspy_assert_input_budget(
+                            label=f"{label} (refusal correction)",
+                            fields={"prompt": current_prompt},
+                        )
                 return CallExecutionOutcome(
-                    text=state,
-                    usage=TokenUsage(),
-                    latency_ms=latency_ms,
-                    meta_refusal_detected=refused,
-                    status="meta_refusal" if refused else "ok",
-                    error="meta_refusal_detected" if refused else None,
+                    text=last_state,
+                    usage=total_usage,
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    meta_refusal_detected=True,
+                    meta_refusal_retries=retries,
+                    status="meta_refusal",
+                    error="meta_refusal_detected",
                 )
             except (TypeError, ValueError) as exc:
                 return CallExecutionOutcome(
                     text="",
-                    usage=TokenUsage(),
+                    usage=total_usage,
                     latency_ms=(time.perf_counter() - started) * 1000.0,
+                    meta_refusal_retries=retries,
                     status="g_error",
                     error=str(exc),
                 )
 
         def leaf_fn(_idx: int, node: Any, trace: Any) -> CallExecutionOutcome:
+            is_singleton_doc = bool(node.total_chunks == 1 and node.is_root)
+            raw_text = str(node.text or "")
+            if not raw_text and is_singleton_doc:
+                raw_text = _trace_text(trace)
             if g_program is None:
-                text = str(node.text or "") or _trace_text(trace)
-                return CallExecutionOutcome(text=text, bypass="identity")
-            text = str(node.text or "") if node.text else _trace_text(trace)
-            return _run_g_prompt(leaf_prompt(text), label=f"g program input for node {node.node_id}")
+                return CallExecutionOutcome(text=raw_text, bypass="identity")
+            if not raw_text.strip() and not is_singleton_doc:
+                if sentinel:
+                    return CallExecutionOutcome(text=str(sentinel), bypass="empty_leaf_sentinel")
+                raw_text = ""
+            return _run_g_prompt(leaf_prompt(raw_text), label=f"g program input for node {node.node_id}")
 
         def merge_fn(_idx: int, node: Any, left: str, right: str, _trace: Any) -> CallExecutionOutcome:
             if g_program is None:
@@ -570,6 +675,8 @@ class DSPyOptimizerMixin:
             if any(n.status == "g_error" for n in nodes) or not effective_state.strip():
                 err = next((n.error for n in nodes if n.error), "empty_root_state")
                 return None, [], "g_error", err
+            if any(n.status == "meta_refusal" for n in nodes):
+                return None, [], "meta_refusal", "meta_refusal_detected"
             names = self._dspy_target_names()
             if names and self.config.f_readout_mode == "per_target_section":
                 return self._score_dspy_per_target_sections(
@@ -581,16 +688,20 @@ class DSPyOptimizerMixin:
                 )
             started = time.perf_counter()
             try:
-                pred = self._dspy_apply_f(f_program, effective_state, tree=trace)
+                pred, f_usage = self._dspy_invoke_with_usage(
+                    f_program, lambda: self._dspy_apply_f(f_program, effective_state, tree=trace)
+                )
                 latency_ms = (time.perf_counter() - started) * 1000.0
                 return (
                     pred,
                     [
                         {
                             "target": "joint" if names else "scalar",
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "total_tokens": 0,
+                            "prompt_tokens": int(f_usage.input_tokens),
+                            "completion_tokens": int(f_usage.output_tokens),
+                            "total_tokens": int(f_usage.total_tokens or 0),
+                            "cached_input_tokens": int(f_usage.cached_input_tokens),
+                            "reasoning_tokens": int(f_usage.reasoning_tokens),
                             "latency_ms": latency_ms,
                         }
                     ],
@@ -606,6 +717,8 @@ class DSPyOptimizerMixin:
                             "prompt_tokens": 0,
                             "completion_tokens": 0,
                             "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
                             "latency_ms": (time.perf_counter() - started) * 1000.0,
                             "error": str(exc),
                         }
@@ -662,8 +775,12 @@ class DSPyOptimizerMixin:
                 )
                 continue
             started = time.perf_counter()
-            with self._dspy_lm_context(f_program):
-                raw = _invoke_program(f_program, state=section_text, target_name=target_name)
+            raw, sec_usage = self._dspy_invoke_with_usage(
+                f_program,
+                lambda s=section_text, t=target_name: _invoke_program(
+                    f_program, state=s, target_name=t
+                ),
+            )
             val = self._parse_scalar_prediction(raw)
             if val is None and isinstance(raw, Mapping) and target_name in raw:
                 val = self._vector_number(raw[target_name])
@@ -672,6 +789,11 @@ class DSPyOptimizerMixin:
                 {
                     "target": target_name,
                     "section_header": header,
+                    "prompt_tokens": int(sec_usage.input_tokens),
+                    "completion_tokens": int(sec_usage.output_tokens),
+                    "total_tokens": int(sec_usage.total_tokens or 0),
+                    "cached_input_tokens": int(sec_usage.cached_input_tokens),
+                    "reasoning_tokens": int(sec_usage.reasoning_tokens),
                     "latency_ms": (time.perf_counter() - started) * 1000.0,
                 }
             )
@@ -1772,6 +1894,84 @@ def _redacted_config(config: Any) -> dict[str, Any]:
             lm[key] = f"<{type(lm[key]).__name__}>"
     payload["lm_config"] = lm
     return payload
+
+
+def _program_state_digest(program: Any) -> str | None:
+    if program is None:
+        return None
+    dump_state = getattr(program, "dump_state", None)
+    if callable(dump_state):
+        try:
+            return tree_config_digest({"state": dump_state()})
+        except Exception:
+            pass
+    return f"{type(program).__module__}.{type(program).__qualname__}"
+
+
+def _extract_detail_int(details: Any, key: str) -> int:
+    if details is None:
+        return 0
+    if isinstance(details, Mapping):
+        val = details.get(key)
+    else:
+        val = getattr(details, key, None)
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _token_usage_from_usage_row(row: Any) -> TokenUsage:
+    if not isinstance(row, Mapping):
+        return TokenUsage()
+    prompt_t = max(0, int(row.get("prompt_tokens") or row.get("input_tokens") or 0))
+    comp_t = max(0, int(row.get("completion_tokens") or row.get("output_tokens") or 0))
+    raw_total = row.get("total_tokens")
+    total_t = max(0, int(raw_total)) if raw_total is not None else (prompt_t + comp_t)
+    cached_t = _extract_detail_int(row.get("prompt_tokens_details"), "cached_tokens")
+    cache_write_t = _extract_detail_int(row.get("prompt_tokens_details"), "cache_write_tokens")
+    reason_t = _extract_detail_int(row.get("completion_tokens_details"), "reasoning_tokens")
+    return TokenUsage(
+        input_tokens=prompt_t,
+        output_tokens=comp_t,
+        total_tokens=total_t,
+        cached_input_tokens=cached_t,
+        cache_write_input_tokens=cache_write_t,
+        reasoning_tokens=reason_t,
+    )
+
+
+def _sum_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
+    in_t = int(left.input_tokens) + int(right.input_tokens)
+    out_t = int(left.output_tokens) + int(right.output_tokens)
+    tot_t = int(left.total_tokens or 0) + int(right.total_tokens or 0)
+    return TokenUsage(
+        input_tokens=in_t,
+        output_tokens=out_t,
+        total_tokens=tot_t if tot_t > 0 else (in_t + out_t),
+        cached_input_tokens=int(left.cached_input_tokens) + int(right.cached_input_tokens),
+        cache_write_input_tokens=(
+            int(left.cache_write_input_tokens) + int(right.cache_write_input_tokens)
+        ),
+        reasoning_tokens=int(left.reasoning_tokens) + int(right.reasoning_tokens),
+    )
+
+
+def _token_usage_from_dspy_tracker(totals: Any) -> TokenUsage:
+    acc = TokenUsage()
+    if not isinstance(totals, Mapping):
+        return acc
+    for row in totals.values():
+        acc = _sum_token_usage(acc, _token_usage_from_usage_row(row))
+    return acc
+
+
+def _token_usage_from_dspy_history(entries: Sequence[Any]) -> TokenUsage:
+    acc = TokenUsage()
+    for entry in entries:
+        if isinstance(entry, Mapping):
+            acc = _sum_token_usage(acc, _token_usage_from_usage_row(entry.get("usage")))
+    return acc
 
 
 __all__ = ["DSPyOptimizerMixin"]

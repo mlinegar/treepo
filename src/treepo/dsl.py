@@ -274,14 +274,14 @@ def _validate_srswor_inputs(
 
     if y_hat.ndim != 1 or y_hat.size < 2:
         raise ValueError("y_hat_all must be a 1D sequence with N >= 2.")
-    if np.any(np.isnan(y_hat)):
-        raise ValueError("y_hat_all must not contain NaNs.")
+    if not np.all(np.isfinite(y_hat)):
+        raise ValueError("y_hat_all must contain only finite values.")
     if y_gold.ndim != 1 or idx.ndim != 1 or y_gold.size != idx.size:
         raise ValueError(
             "y_gold_sampled and sampled_idx must be 1D sequences of equal length."
         )
-    if np.any(np.isnan(y_gold)):
-        raise ValueError("y_gold_sampled must not contain NaNs.")
+    if not np.all(np.isfinite(y_gold)):
+        raise ValueError("y_gold_sampled must contain only finite values.")
     n = idx.size
     pop_n = y_hat.size
     if n < 2 or n > pop_n:
@@ -290,7 +290,7 @@ def _validate_srswor_inputs(
         raise ValueError(f"sampled_idx entries must lie in [0, {pop_n - 1}].")
     if np.unique(idx).size != n:
         raise ValueError("sampled_idx must contain unique indices (SRSWOR).")
-    if not (0.0 < alpha < 1.0):
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
     return y_hat, y_gold, idx
 
@@ -420,12 +420,19 @@ def power_tuned_ppi_srswor(
     clip_lambda: bool = True,
     crossfit: bool = False,
     n_folds: int = 5,
-    seed: int = 0,
+    seed: Optional[int] = 0,
 ) -> PowerTunedPPIResult:
     """PPI++ / GREG power-tuned difference mean under SRSWOR.
 
     When ``crossfit=True``, uses K-fold cross-fitting with finite-population-exact
     leave-training-fold-out centering for exact zero finite-sample bias.
+
+    Note on fold-assignment exchangeability: exact finite-population
+    unbiasedness requires that the fold partition be symmetric with respect to
+    the unordered sampled subset. Pass ``sampled_idx`` in random draw order
+    (as returned by ``rng.choice(N, size=n, replace=False)``), vary ``seed``
+    across repeated draws, or pass ``seed=None`` to draw a fresh random fold
+    permutation whenever ``sampled_idx`` has been sorted.
     """
     y_hat, y_gold, idx = _validate_srswor_inputs(
         y_hat_all, y_gold_sampled, sampled_idx, alpha
@@ -554,8 +561,8 @@ def allocate_disagreement_strata(
     scores = np.asarray(disagreement_scores, dtype=float)
     if scores.ndim != 1 or scores.size < 4:
         raise ValueError("disagreement_scores must be a 1D sequence with N >= 4.")
-    if np.any(np.isnan(scores)):
-        raise ValueError("disagreement_scores must not contain NaNs.")
+    if not np.all(np.isfinite(scores)):
+        raise ValueError("disagreement_scores must contain only finite values.")
     pop_n = int(scores.size)
     if n_strata < 2:
         raise ValueError(f"n_strata must be >= 2, got {n_strata!r}.")
@@ -563,7 +570,7 @@ def allocate_disagreement_strata(
         raise ValueError(
             f"n_total={n_total} must satisfy 2 * n_strata ({2 * n_strata}) <= n_total <= N ({pop_n})."
         )
-    if not (0.0 < pi_min <= 1.0):
+    if not math.isfinite(float(pi_min)) or not (0.0 < pi_min <= 1.0):
         raise ValueError(f"pi_min must lie in (0, 1], got {pi_min!r}.")
     if strategy not in {"proportional", "neyman_proxy", "oversample_high"}:
         raise ValueError(
@@ -825,8 +832,8 @@ def _as_2d_design(arr: Sequence[Any], name: str) -> np.ndarray:
         a = a[:, None]
     if a.ndim != 2:
         raise ValueError(f"{name} must be 1D or 2D, got shape {a.shape}.")
-    if np.any(np.isnan(a)):
-        raise ValueError(f"{name} must not contain NaNs.")
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} must contain only finite values.")
     return a
 
 
@@ -1381,13 +1388,13 @@ def dsl_ols_regression(
         raise ValueError(
             f"X_all has {x_hat_raw.shape[0]} rows, expected N={pop_n} to match y_all_hat."
         )
-    if y_hat.ndim != 1 or np.any(np.isnan(y_hat)):
-        raise ValueError("y_all_hat must be a 1D sequence without NaNs.")
+    if y_hat.ndim != 1 or not np.all(np.isfinite(y_hat)):
+        raise ValueError("y_all_hat must be a 1D sequence of finite values.")
     if idx.ndim != 1 or idx.size < 2 or idx.size > pop_n:
         raise ValueError(f"sampled_idx must be 1D with 2 <= n <= N={pop_n}.")
     if np.any(idx < 0) or np.any(idx >= pop_n) or np.unique(idx).size != idx.size:
         raise ValueError("sampled_idx must contain unique indices in [0, N-1].")
-    if not (0.0 < alpha < 1.0):
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
     if non_psd_fallback not in {"shrink_to_gold", "gold_ols", "eigen_clip"}:
         raise ValueError(
@@ -1405,8 +1412,8 @@ def dsl_ols_regression(
         y_has_error = False
     else:
         y_gold = np.asarray(y_gold_sampled, dtype=float)
-        if y_gold.ndim != 1 or y_gold.size != n or np.any(np.isnan(y_gold)):
-            raise ValueError("y_gold_sampled must be 1D of length n without NaNs.")
+        if y_gold.ndim != 1 or y_gold.size != n or not np.all(np.isfinite(y_gold)):
+            raise ValueError("y_gold_sampled must be 1D of length n with finite values.")
         y_has_error = bool(np.any(np.abs(y_gold - y_hat[idx]) > 0.0))
 
     if X_gold_sampled is None:
@@ -1435,8 +1442,8 @@ def dsl_ols_regression(
         uniform_pi = True
     else:
         pi = np.asarray(pi_all, dtype=float)
-        if pi.shape != (pop_n,) or np.any(np.isnan(pi)) or np.any(pi <= 0.0) or np.any(pi > 1.0):
-            raise ValueError("pi_all must be a length-N array with values in (0, 1].")
+        if pi.shape != (pop_n,) or not np.all(np.isfinite(pi)) or np.any(pi <= 0.0) or np.any(pi > 1.0):
+            raise ValueError("pi_all must be a length-N finite array with values in (0, 1].")
         uniform_pi = bool(np.allclose(pi, pi[0]))
 
     if fe_groups is not None:
@@ -1804,7 +1811,7 @@ def dsl_ppipp_estimate(
     clip_lambda: bool = True,
     crossfit: bool = True,
     n_folds: int = 5,
-    seed: int = 0,
+    seed: Optional[int] = 0,
 ) -> Union[PowerTunedPPIResult, StratifiedDifferenceResult]:
     """Convenience entry point for design-based PPI++ or stratified DSL inference."""
     if strata_all is not None:

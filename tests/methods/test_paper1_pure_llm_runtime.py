@@ -507,13 +507,16 @@ def test_figure3_end_to_end_workflow_with_predict_audit_and_dsl(tmp_path: Path) 
         strata = allocate_disagreement_strata(
             np.abs(preds_4k.scores - preds_16k.scores), n_total=10, n_strata=2
         )
-        sampled_idx = strata.sample_indices(rng)
-        gold_sampled = gold_all[sampled_idx]
+        strat_idx = strata.sample_indices(rng)
+        gold_strat = gold_all[strat_idx]
         strat_res = stratified_difference_estimate(
-            preds_4k.scores, strata.strata_all, gold_sampled, sampled_idx
+            preds_4k.scores, strata.strata_all, gold_strat, strat_idx
         )
+        # SRSWOR PPI++ uses an independent SRSWOR draw (never an unequal-prob stratified draw).
+        srswor_idx = rng.choice(len(gold_all), size=10, replace=False)
+        gold_srswor = gold_all[srswor_idx]
         ppi_res = power_tuned_ppi_srswor(
-            preds_4k.scores, gold_sampled, sampled_idx, crossfit=True, n_folds=2, seed=0
+            preds_4k.scores, gold_srswor, srswor_idx, crossfit=True, n_folds=2, seed=0
         )
         assert math.isfinite(strat_res.estimate) and strat_res.se >= 0.0
         assert math.isfinite(ppi_res.estimate) and ppi_res.se >= 0.0

@@ -473,10 +473,32 @@ class PromptedLLMFamily:
                 "recompression_rounds": recomp_rounds,
                 "sentinel": sentinel,
                 "target_names": list(self.config.target_names),
+                "target_oracle_ids": list(self.config.target_oracle_ids),
                 "f_readout_mode": self.config.f_readout_mode,
+                "section_headers": list(section_headers),
+                "section_target_map": dict(policy.section_target_map or self.config.section_target_map or {}),
+                "system_prompt": str(self.config.system_prompt),
+                "prompt_template": str(self.config.prompt_template),
+                "per_target_system_prompts": dict(self.config.per_target_system_prompts or {}),
+                "per_target_prompt_templates": dict(self.config.per_target_prompt_templates or {}),
+                "role_prompt_policy": asdict(policy),
+                "temperature": float(self.config.temperature),
+                "max_tokens": int(self.config.max_tokens),
+                "max_completion_tokens": max_comp,
+                "default_extra_body": dict(self.config.default_extra_body or {}),
                 "truncation_policy": trunc_policy,
                 "max_context_tokens": max_ctx,
+                "prompt_overhead_tokens": overhead,
                 "max_input_chars": max_in_chars,
+                "root_target_partial": bool(self.config.root_target_partial),
+                "min_score": self.config.min_score,
+                "max_score": self.config.max_score,
+                "target_min": self.config.target_min,
+                "target_max": self.config.target_max,
+                "score_regex": str(self.config.score_regex),
+                "enable_meta_refusal_guard": bool(self.config.enable_meta_refusal_guard),
+                "meta_refusal_pattern": self.config.meta_refusal_pattern,
+                "max_refusal_retries": int(self.config.max_refusal_retries),
             }
         )
 
@@ -616,15 +638,58 @@ class PromptedLLMFamily:
         )
         scale = float(g.get("scale", 100.0))
         max_comp = self._effective_max_completion_tokens()
+        trunc_policy = self._effective_truncation_policy()
+        max_ctx = self.config.max_context_tokens
+        overhead = int(self.config.prompt_overhead_tokens)
+        max_in_chars = self.config.max_input_chars
         cfg_digest = tree_config_digest(
             {
                 "family": self.name,
                 "model": self.config.model,
                 "operator": FIXED_OPERATOR_EXACT_ADDITIVE_MERGE,
                 "scale": scale,
+                "leaf_system_prompt": leaf_sys,
+                "leaf_user_template": leaf_tmpl,
+                "temperature": float(self.config.temperature),
+                "max_completion_tokens": max_comp,
+                "default_extra_body": dict(self.config.default_extra_body or {}),
+                "truncation_policy": trunc_policy,
+                "max_context_tokens": max_ctx,
+                "prompt_overhead_tokens": overhead,
+                "max_input_chars": max_in_chars,
                 "target_names": list(self.config.target_names),
+                "min_score": self.config.min_score,
+                "max_score": self.config.max_score,
             }
         )
+
+        def preflight_doc(
+            _idx: int,
+            _tree: Any,
+            plan: list[Any],
+        ) -> tuple[list[Any], bool, int, bool]:
+            updated = list(plan)
+            any_truncated = False
+            dropped_total = 0
+            for pos, node in enumerate(updated):
+                if node.call_kind != "leaf":
+                    continue
+                prepared, trunc, dropped, overflow = prepare_bounded_text(
+                    node.text,
+                    truncation_policy=trunc_policy,
+                    max_context_tokens=max_ctx,
+                    max_completion_tokens=max_comp,
+                    prompt_overhead_tokens=overhead,
+                    max_input_chars=max_in_chars,
+                    token_count_fn=self._token_count_fn,
+                )
+                if overflow:
+                    return updated, any_truncated, dropped_total, True
+                if trunc:
+                    any_truncated = True
+                    dropped_total += dropped
+                    updated[pos] = replace(node, text=prepared)
+            return updated, any_truncated, dropped_total, False
 
         def leaf_fn(_idx: int, node: Any, _tree: Any) -> CallExecutionOutcome:
             messages = [
@@ -683,8 +748,16 @@ class PromptedLLMFamily:
             _idx: int,
             _tree: Any,
             root_state: str,
-            _nodes: Sequence[NodeCallTrace],
+            nodes: Sequence[NodeCallTrace],
         ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+            failed_node = next((n for n in nodes if str(n.status) != "ok"), None)
+            if failed_node is not None:
+                return (
+                    None,
+                    [],
+                    "leaf_parse_error" if failed_node.call_kind == "leaf" else str(failed_node.status),
+                    failed_node.error or f"node_failed:{failed_node.node_id}",
+                )
             score = readout_delta_mass_rile(root_state, scale=scale)
             if score is None:
                 return None, [], "parse_error", "unparseable_root_delta_mass"
@@ -707,6 +780,7 @@ class PromptedLLMFamily:
             token_count_fn=self._token_count_fn,
             trace_checkpoint_path=self.config.trace_checkpoint_path,
             config_digest=cfg_digest,
+            preflight_doc_fn=preflight_doc,
         )
 
     def _execute_chunk_and_average(
@@ -720,14 +794,52 @@ class PromptedLLMFamily:
 
         policy = self._resolve_role_prompt_policy(g)
         sentinel = self._resolve_sentinel(g)
+        trunc_policy = self._effective_truncation_policy()
+        max_ctx = self.config.max_context_tokens
+        max_comp = self._effective_max_completion_tokens()
+        overhead = int(self.config.prompt_overhead_tokens)
+        max_in_chars = self.config.max_input_chars
         _, count_method = count_tokens("x", self._token_count_fn)
         workers = max(1, int(self.config.max_concurrency))
 
         planned_docs = [_plan_tree_execution(tree, idx) for idx, tree in enumerate(trees)]
+        overflow_docs: set[int] = set()
+        doc_trunc_info: dict[int, tuple[bool, int]] = {}
         leaf_jobs: list[tuple[int, int, Any, Any]] = []
         for doc_idx, (_tid, _did, _split, plan) in enumerate(planned_docs):
             leaves = [n for n in plan if n.call_kind == "leaf"]
-            for leaf_pos, node in enumerate(leaves):
+            prepared_leaves: list[Any] = []
+            any_truncated = False
+            dropped_total = 0
+            doc_overflow = False
+            for node in leaves:
+                if (
+                    self.config.truncation_policy is not None
+                    or max_ctx is not None
+                    or max_in_chars is not None
+                ):
+                    prepared_txt, trunc, dropped, overflow = prepare_bounded_text(
+                        node.text,
+                        truncation_policy=trunc_policy,
+                        max_context_tokens=max_ctx,
+                        max_completion_tokens=max_comp,
+                        prompt_overhead_tokens=overhead,
+                        max_input_chars=max_in_chars,
+                        token_count_fn=self._token_count_fn,
+                    )
+                    if overflow:
+                        doc_overflow = True
+                        break
+                    if trunc:
+                        any_truncated = True
+                        dropped_total += dropped
+                        node = replace(node, text=prepared_txt)
+                prepared_leaves.append(node)
+            doc_trunc_info[doc_idx] = (any_truncated, dropped_total)
+            if doc_overflow:
+                overflow_docs.add(doc_idx)
+                continue
+            for leaf_pos, node in enumerate(prepared_leaves):
                 leaf_jobs.append((doc_idx, leaf_pos, node, trees[doc_idx]))
 
         def score_one_leaf(job: tuple[int, int, Any, Any]) -> tuple[int, int, Any, NodeCallTrace]:
@@ -784,9 +896,61 @@ class PromptedLLMFamily:
 
         traces: list[TreeExecutionTrace] = []
         names = self._target_names()
-        for doc_idx, (tree_id, doc_id, split, _plan) in enumerate(planned_docs):
+        for doc_idx, (tree_id, doc_id, split, plan) in enumerate(planned_docs):
+            doc_truncated, doc_chars_dropped = doc_trunc_info.get(doc_idx, (False, 0))
+            if doc_idx in overflow_docs:
+                n_leaves_doc = sum(1 for n in plan if n.call_kind == "leaf")
+                traces.append(
+                    TreeExecutionTrace(
+                        tree_id=tree_id,
+                        doc_id=doc_id,
+                        split=split,
+                        leaf_count=n_leaves_doc,
+                        merge_count=0,
+                        recompression_count=0,
+                        root_node_id="chunk_and_average_root",
+                        root_summary="",
+                        pre_recompression_root_summary="",
+                        prediction=None,
+                        status="context_overflow",
+                        error="input exceeds max_context_tokens",
+                        truncated=doc_truncated,
+                        chars_dropped=doc_chars_dropped,
+                        nodes=(),
+                        readout_calls=(),
+                    )
+                )
+                continue
             entries = sorted(by_doc.get(doc_idx, ()), key=lambda row: row[0])
             node_traces = tuple(row[2] for row in entries)
+            if any(n.status == "context_overflow" for n in node_traces):
+                traces.append(
+                    TreeExecutionTrace(
+                        tree_id=tree_id,
+                        doc_id=doc_id,
+                        split=split,
+                        leaf_count=len(node_traces),
+                        merge_count=0,
+                        recompression_count=0,
+                        root_node_id="chunk_and_average_root",
+                        root_summary="",
+                        pre_recompression_root_summary="",
+                        prediction=None,
+                        status="context_overflow",
+                        error="input exceeds max_context_tokens",
+                        doc_prompt_tokens=sum(n.prompt_tokens for n in node_traces),
+                        doc_completion_tokens=sum(n.completion_tokens for n in node_traces),
+                        doc_total_tokens=sum(n.total_tokens for n in node_traces),
+                        doc_peak_prompt_tokens=max([0] + [n.prompt_tokens for n in node_traces]),
+                        doc_cached_input_tokens=sum(n.cached_input_tokens for n in node_traces),
+                        doc_reasoning_tokens=sum(n.reasoning_tokens for n in node_traces),
+                        truncated=doc_truncated,
+                        chars_dropped=doc_chars_dropped,
+                        nodes=node_traces,
+                        readout_calls=(),
+                    )
+                )
+                continue
             leaf_preds = [row[1] for row in entries if row[1] is not None]
             if not leaf_preds:
                 agg_pred: Any = None
@@ -830,6 +994,8 @@ class PromptedLLMFamily:
                         [n.summary_token_len for n in node_traces],
                         count_method=count_method,
                     ),
+                    truncated=doc_truncated,
+                    chars_dropped=doc_chars_dropped,
                     nodes=node_traces,
                     readout_calls=(),
                 )
@@ -881,7 +1047,25 @@ class PromptedLLMFamily:
                 None,
             )
 
-        proxy = _TextOnlyTree(state_text, metadata=getattr(tree, "metadata", None))
+        prepared_state = state_text
+        if (
+            self.config.truncation_policy is not None
+            or self.config.max_context_tokens is not None
+            or self.config.max_input_chars is not None
+        ):
+            prepared_state, _trunc, _dropped, overflow = prepare_bounded_text(
+                state_text,
+                truncation_policy=self._effective_truncation_policy(),
+                max_context_tokens=self.config.max_context_tokens,
+                max_completion_tokens=int(self.config.max_tokens),
+                prompt_overhead_tokens=int(self.config.prompt_overhead_tokens),
+                max_input_chars=self.config.max_input_chars,
+                token_count_fn=self._token_count_fn,
+            )
+            if overflow:
+                return None, [], "context_overflow", "input exceeds max_context_tokens"
+
+        proxy = _TextOnlyTree(prepared_state, metadata=getattr(tree, "metadata", None))
         prompt = self.render_prompt(proxy, f=f, g=g, allow_legacy_slice=False)
         messages = [
             {"role": "system", "content": str(self.config.system_prompt)},
@@ -949,6 +1133,22 @@ class PromptedLLMFamily:
                     }
                 )
                 continue
+            if (
+                self.config.truncation_policy is not None
+                or self.config.max_context_tokens is not None
+                or self.config.max_input_chars is not None
+            ):
+                section_text, _trunc, _dropped, overflow = prepare_bounded_text(
+                    section_text,
+                    truncation_policy=self._effective_truncation_policy(),
+                    max_context_tokens=self.config.max_context_tokens,
+                    max_completion_tokens=int(self.config.max_tokens),
+                    prompt_overhead_tokens=int(self.config.prompt_overhead_tokens),
+                    max_input_chars=self.config.max_input_chars,
+                    token_count_fn=self._token_count_fn,
+                )
+                if overflow:
+                    return None, call_records, "context_overflow", "input exceeds max_context_tokens"
             sys_prompt = str(
                 self.config.per_target_system_prompts.get(target_name) or self.config.system_prompt
             )
@@ -1320,15 +1520,12 @@ class _PromptedTextStatistic:
         unit_ids = tuple(tree_row_id(tree, idx, fallback_prefix="tree") for idx, tree in enumerate(unit_list))
         base_metadata = {"statistic": self.info.name, "state_kind": self.info.state_kind}
 
-        # Reuse realized traces if the family just evaluated these exact trees
-        # under a non-identity fixed/learned g operator (prevents double-calling
-        # live vLLM endpoints and emits C1/C2/C3 rows incl. root merge).
+        # Reuse realized traces whenever the family just evaluated these exact
+        # trees (including g_mode="identity" full_doc_direct / truncated_direct,
+        # so audit_laws=True never fires 4x live HTTP calls or fabricates C3 on L=1).
         cached_traces = getattr(self.family, "_last_eval_traces", None) or []
         cached_ids = getattr(self.family, "_last_eval_tree_ids", ())
-        has_nonidentity_g = (
-            self._g is not None and not _is_identity_g(self._g)
-        )
-        if cached_traces and tuple(cached_ids) == unit_ids and has_nonidentity_g:
+        if cached_traces and tuple(cached_ids) == unit_ids:
             return self._rows_from_realized_traces(cached_traces, unit_list, base_metadata)
 
         # For named vectors without realized traces, emit rows from explicit
@@ -1336,76 +1533,87 @@ class _PromptedTextStatistic:
         if self.family._target_names():
             return ()
 
+        saved_traces = list(getattr(self.family, "_last_eval_traces", None) or [])
+        saved_ids = tuple(getattr(self.family, "_last_eval_tree_ids", ()) or ())
+        saved_audits = list(getattr(self.family, "_last_eval_call_audit_records", None) or [])
+        saved_telemetry = dict(getattr(self.family, "_last_eval_telemetry", None) or {})
         rows: list[LocalLawAuditRow] = []
-        for idx, tree in enumerate(unit_list):
-            tree_id = unit_ids[idx]
-            leaves = list(tree_leaves(tree) or ())
-            texts = [self.encode_leaf(leaf) for leaf in leaves]
-            state = fold(texts, self.merge, schedule="balanced") if texts else ""
-            depths = merge_depths(len(leaves), schedule="balanced") if leaves else []
-            for leaf_idx, leaf in enumerate(leaves):
-                score = getattr(leaf, "score", None)
-                if score is None:
-                    score = getattr(leaf, "label", None)
-                if score is None or isinstance(score, (Mapping, bool)):
-                    continue
-                try:
-                    gold_val = float(score)
-                except (TypeError, ValueError):
-                    continue
-                leaf_predictions = self.family.score_roots_with_f(
-                    f=self._f, g=None, trees=[leaf]
-                )
-                prediction = leaf_predictions[0] if leaf_predictions else None
-                if prediction is None or isinstance(prediction, Mapping):
-                    continue
-                loss = float((float(prediction) - gold_val) ** 2)
-                rows.append(
-                    LocalLawAuditRow(
-                        row_id=f"{tree_id}:leaf:{leaf_idx}",
-                        law_kind=LawKind.C1_LEAF,
-                        proxy_loss=loss,
-                        oracle_loss=loss,
-                        observed=True,
-                        propensity=1.0,
-                        depth=int(depths[leaf_idx]) if leaf_idx < len(depths) else 0,
-                        metadata={
-                            **base_metadata,
-                            "check": "gold_leaf_readout",
-                            "law_facet": "c1_readout_proxy",
-                            "evidence_kind": "readout_proxy",
-                            "semantic_scope": "realized_call",
-                            "universal_relational_law": False,
-                        },
+        try:
+            for idx, tree in enumerate(unit_list):
+                tree_id = unit_ids[idx]
+                leaves = list(tree_leaves(tree) or ())
+                texts = [self.encode_leaf(leaf) for leaf in leaves]
+                state = fold(texts, self.merge, schedule="balanced") if texts else ""
+                depths = merge_depths(len(leaves), schedule="balanced") if leaves else []
+                for leaf_idx, leaf in enumerate(leaves):
+                    score = getattr(leaf, "score", None)
+                    if score is None:
+                        score = getattr(leaf, "label", None)
+                    if score is None or isinstance(score, (Mapping, bool)):
+                        continue
+                    try:
+                        gold_val = float(score)
+                    except (TypeError, ValueError):
+                        continue
+                    leaf_predictions = self.family.score_roots_with_f(
+                        f=self._f, g=None, trees=[leaf]
                     )
-                )
-            composed = self.readout(state) if str(state).strip() else None
-            direct = self.predict_tree(tree)
-            if (
-                composed is not None
-                and direct is not None
-                and not isinstance(composed, Mapping)
-                and not isinstance(direct, Mapping)
-            ):
-                loss = float((float(composed) - float(direct)) ** 2)
-                rows.append(
-                    LocalLawAuditRow(
-                        row_id=f"{tree_id}:composition",
-                        law_kind=LawKind.C3_MERGE,
-                        proxy_loss=loss,
-                        oracle_loss=loss,
-                        observed=True,
-                        propensity=1.0,
-                        metadata={
-                            **base_metadata,
-                            "check": "composed_vs_direct_readout",
-                            "law_facet": "c3_realized_readout_proxy",
-                            "evidence_kind": "readout_proxy",
-                            "semantic_scope": "realized_call",
-                            "universal_relational_law": False,
-                        },
+                    prediction = leaf_predictions[0] if leaf_predictions else None
+                    if prediction is None or isinstance(prediction, Mapping):
+                        continue
+                    loss = float((float(prediction) - gold_val) ** 2)
+                    rows.append(
+                        LocalLawAuditRow(
+                            row_id=f"{tree_id}:leaf:{leaf_idx}",
+                            law_kind=LawKind.C1_LEAF,
+                            proxy_loss=loss,
+                            oracle_loss=loss,
+                            observed=True,
+                            propensity=1.0,
+                            depth=int(depths[leaf_idx]) if leaf_idx < len(depths) else 0,
+                            metadata={
+                                **base_metadata,
+                                "check": "gold_leaf_readout",
+                                "law_facet": "c1_readout_proxy",
+                                "evidence_kind": "readout_proxy",
+                                "semantic_scope": "realized_call",
+                                "universal_relational_law": False,
+                            },
+                        )
                     )
-                )
+                if len(leaves) >= 2:
+                    composed = self.readout(state) if str(state).strip() else None
+                    direct = self.predict_tree(tree)
+                    if (
+                        composed is not None
+                        and direct is not None
+                        and not isinstance(composed, Mapping)
+                        and not isinstance(direct, Mapping)
+                    ):
+                        loss = float((float(composed) - float(direct)) ** 2)
+                        rows.append(
+                            LocalLawAuditRow(
+                                row_id=f"{tree_id}:composition",
+                                law_kind=LawKind.C3_MERGE,
+                                proxy_loss=loss,
+                                oracle_loss=loss,
+                                observed=True,
+                                propensity=1.0,
+                                metadata={
+                                    **base_metadata,
+                                    "check": "composed_vs_direct_readout",
+                                    "law_facet": "c3_realized_readout_proxy",
+                                    "evidence_kind": "readout_proxy",
+                                    "semantic_scope": "realized_call",
+                                    "universal_relational_law": False,
+                                },
+                            )
+                        )
+        finally:
+            self.family._last_eval_traces = saved_traces
+            self.family._last_eval_tree_ids = saved_ids
+            self.family._last_eval_call_audit_records = saved_audits
+            self.family._last_eval_telemetry = saved_telemetry
         return tuple(rows)
 
     def _rows_from_realized_traces(
@@ -1430,15 +1638,17 @@ class _PromptedTextStatistic:
                     law_kind = LawKind.C3_MERGE
 
                 # Exact additive merge carries exact (Delta, M) predictions at every node.
-                pred_val: Any = None
-                if node.bypass == "exact_additive_merge" or (
-                    node.text_summary.startswith("{") and '"rile"' in node.text_summary
+                pred_val: Any = trace.prediction if node.is_root else None
+                if pred_val is None and (
+                    node.bypass == "exact_additive_merge"
+                    or (node.text_summary.startswith("{") and '"rile"' in node.text_summary)
                 ):
                     dm = parse_delta_mass_json(node.text_summary)
-                    if dm is not None and dm["mass"] > 0.0:
-                        pred_val = 100.0 * dm["delta"] / dm["mass"]
-                elif node.is_root:
-                    pred_val = trace.prediction
+                    if dm is not None:
+                        if dm.get("rile") is not None:
+                            pred_val = float(dm["rile"])
+                        elif dm["mass"] > 0.0:
+                            pred_val = 100.0 * dm["delta"] / dm["mass"]
 
                 src = node_lookup.get(node.node_id)
                 gold_val: Any = None

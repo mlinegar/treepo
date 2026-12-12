@@ -132,36 +132,22 @@ def norm_cdf(z: float) -> float:
     return 0.5 * math.erfc(-float(z) / _SQRT2)
 
 
-def norm_ppf(q: float) -> float:
-    """Standard normal quantile ``Phi^{-1}(q)`` accurate to ~1e-15."""
-    if not (0.0 < q < 1.0):
-        if q == 0.0:
-            return float("-inf")
-        if q == 1.0:
-            return float("inf")
-        raise ValueError(f"Quantile q must lie in [0, 1], got {q!r}.")
-    if q == 0.5:
-        return 0.0
-    if q < 0.5:
-        return -norm_ppf(1.0 - q)
-
-    # Solve 0.5 * erfc(z / sqrt(2)) = 1 - q for z > 0.
-    tail = 1.0 - q
-    # Bracket z > 0 tightly, then refine with bisection + Newton steps.
+def _norm_ppf_tail(tail: float) -> float:
+    """Positive quantile ``z > 0`` solving ``0.5 * erfc(z / sqrt(2)) = tail`` for ``tail in (0, 0.5)``."""
     lo = 0.0
     hi = 1.0
     while 0.5 * math.erfc(hi / _SQRT2) > tail:
         lo = hi
         hi *= 2.0
-    for _ in range(60):
+    for _ in range(80):
         mid = 0.5 * (lo + hi)
         if 0.5 * math.erfc(mid / _SQRT2) > tail:
             lo = mid
         else:
             hi = mid
     z = 0.5 * (lo + hi)
-    # Two Newton polish steps using exact upper-tail residual.
-    for _ in range(3):
+    # Newton polish steps using exact upper-tail residual (works down to tail ~ 1e-300).
+    for _ in range(4):
         err = 0.5 * math.erfc(z / _SQRT2) - tail
         pdf = math.exp(-0.5 * z * z) / _SQRT_2PI
         if pdf <= 0.0:
@@ -174,6 +160,23 @@ def norm_ppf(q: float) -> float:
         if abs(step) <= 1e-15 * max(1.0, abs(z)):
             break
     return float(z)
+
+
+def norm_ppf(q: float) -> float:
+    """Standard normal quantile ``Phi^{-1}(q)`` accurate to ~1e-15 across both tails."""
+    if not (0.0 < q < 1.0):
+        if q == 0.0:
+            return float("-inf")
+        if q == 1.0:
+            return float("inf")
+        raise ValueError(f"Quantile q must lie in [0, 1], got {q!r}.")
+    if q == 0.5:
+        return 0.0
+    # Solve directly on tail = min(q, 1 - q) so small q < 0.5 never suffers
+    # catastrophic cancellation in (1 - q).
+    if q < 0.5:
+        return float(-_norm_ppf_tail(float(q)))
+    return float(_norm_ppf_tail(1.0 - float(q)))
 
 
 def t_cdf(t: float, df: float) -> float:
@@ -211,33 +214,35 @@ def t_ppf(q: float, df: float) -> float:
         raise ValueError(f"Quantile q must lie in [0, 1], got {q!r}.")
     if q == 0.5:
         return 0.0
-    if q < 0.5:
-        return -t_ppf(1.0 - q, nu)
+    # Solve directly on tail = min(q, 1 - q) with sign so small q < 0.5 never
+    # loses precision to (1 - q) cancellation.
+    sign = -1.0 if q < 0.5 else 1.0
+    tail = float(q) if q < 0.5 else (1.0 - float(q))
 
     if math.isinf(nu) or nu >= 1e10:
-        return norm_ppf(q)
+        return float(sign * _norm_ppf_tail(tail))
     if nu >= 1e5:
-        z = norm_ppf(q)
+        z = _norm_ppf_tail(tail)
         z2 = z * z
         g1 = (z2 + 1.0) * z / 4.0
         g2 = ((5.0 * z2 + 16.0) * z2 + 3.0) * z / 96.0
         g3 = (((3.0 * z2 + 19.0) * z2 + 17.0) * z2 - 15.0) * z / 384.0
-        return float(z + g1 / nu + g2 / (nu * nu) + g3 / (nu * nu * nu))
+        return float(sign * (z + g1 / nu + g2 / (nu * nu) + g3 / (nu * nu * nu)))
     if nu == 1.0:
-        return float(1.0 / math.tan(math.pi * (1.0 - q)))
+        return float(sign / math.tan(math.pi * tail))
     if nu == 2.0:
-        return float((2.0 * q - 1.0) * math.sqrt(2.0 / (4.0 * q * (1.0 - q))))
+        return float(sign * (1.0 - 2.0 * tail) * math.sqrt(2.0 / (4.0 * tail * (1.0 - tail))))
 
-    # Avoid cancellation across the full (nu, q) plane:
-    # Let v = t^2 / (nu + t^2) = 1 - u. Then I_v(1/2, nu/2) = 2*q - 1 and
-    # I_u(nu/2, 1/2) = 2*(1 - q). Invert whichever of v or u lies in (0, 0.5].
-    p_central = 2.0 * q - 1.0
+    # Avoid cancellation across the full (nu, tail) plane:
+    # Let v = t^2 / (nu + t^2) = 1 - u. Then I_v(1/2, nu/2) = 1 - 2*tail and
+    # I_u(nu/2, 1/2) = 2*tail. Invert whichever of v or u lies in (0, 0.5].
+    p_central = 1.0 - 2.0 * tail
     mid_prob = regularized_incomplete_beta(0.5, 0.5, 0.5 * nu)
     if p_central <= mid_prob:
         v = beta_ppf(p_central, 0.5, 0.5 * nu)
-        return float(math.sqrt(nu * v / max(1.0 - v, 1e-300)))
-    u = beta_ppf(2.0 * (1.0 - q), 0.5 * nu, 0.5)
-    return float(math.sqrt(nu * (1.0 - u) / max(u, 1e-300)))
+        return float(sign * math.sqrt(nu * v / max(1.0 - v, 1e-300)))
+    u = beta_ppf(2.0 * tail, 0.5 * nu, 0.5)
+    return float(sign * math.sqrt(nu * (1.0 - u) / max(u, 1e-300)))
 
 
 __all__ = [

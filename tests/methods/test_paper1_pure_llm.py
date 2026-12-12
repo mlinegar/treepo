@@ -1421,6 +1421,620 @@ def test_root_merge_inclusion_call_audit_recompression_ops_and_by_law_kind(
 
 
 # ---------------------------------------------------------------------------
+# Adversarial QC Regression Tests (DEF-01 through DEF-08, DEF-15, DEF-16)
+# ---------------------------------------------------------------------------
+
+
+def test_def01_recompression_single_root_and_first_exit_compatibility(tmp_path: Path) -> None:
+    from treepo.audit import compute_first_exit_indicators
+
+    def responder(payload: dict[str, Any], _idx: int):
+        msgs = payload.get("messages") or []
+        user_txt = str(msgs[-1].get("content", ""))
+        if "SCORE_DOC" in user_txt:
+            return _ok_completion("0.5", prompt_tokens=10, completion_tokens=3)
+        if "ALL_EMPTY_SENTINEL" in user_txt:
+            return _ok_completion(NO_MENTION_SENTINEL, prompt_tokens=8, completion_tokens=3)
+        return _ok_completion("Substantive summary.", prompt_tokens=14, completion_tokens=5)
+
+    tree = _make_balanced_trees(1, 3, split="test", prefix="def01")[0]
+    with _MockOpenAIServer(responder) as srv:
+        for conc in (1, 4):
+            res = treepo.fit(
+                {
+                    "family": "llm",
+                    "g_mode": "fixed",
+                    "train_data": [tree],
+                    "eval_data": [tree],
+                    "initial_artifacts": {"g": prompted_ctree_g_artifact(recompression_rounds=2)},
+                    "backend_config": {
+                        "api_base": srv.base_url,
+                        "model": "mock-model",
+                        "recompression_rounds": 2,
+                        "max_concurrency": conc,
+                        "prompt_template": "SCORE_DOC:\n{text}",
+                        "audit_laws": False,
+                        "output_dir": str(tmp_path / f"def01_c{conc}"),
+                    },
+                    "axis": {"max_iterations": 0, "leaf_count": 3},
+                }
+            )
+            traces = _read_jsonl(res.artifacts["tree_traces"][0])
+            assert traces[0]["root_node_id"].endswith("__recompress_2")
+
+            audit_rows = _read_jsonl(res.artifacts["call_audit_records"][0])
+            roots = [r for r in audit_rows if r["is_root"]]
+            assert len(roots) == 1
+            assert roots[0]["node_id"].endswith("__recompress_2")
+            assert roots[0]["depth"] == 0
+            # Strictly higher height than pre-recompression merge root
+            pre_merge = [r for r in audit_rows if r["node_id"] == "root"][0]
+            assert pre_merge["is_root"] is False
+            assert pre_merge["depth"] == 2
+            assert roots[0]["height"] == pre_merge["height"] + 2
+
+            # Directly consumable by treepo.audit.compute_first_exit_indicators!
+            for row in audit_rows:
+                row["sufficient"] = True
+            fe = compute_first_exit_indicators(audit_rows)
+            assert fe.root_id == roots[0]["node_id"]
+            assert fe.f_total == 0
+
+        # DEF-16: sentinel root bypasses C2 recompress with 0 extra LLM calls
+        calls_before = len(srv.chat_requests)
+        sentinel_tree = build_balanced_tree_record(
+            tree_id="sent_recomp",
+            leaves=["ALL_EMPTY_SENTINEL 0", "ALL_EMPTY_SENTINEL 1"],
+            root_label=0.0,
+            metadata={"split": "test"},
+        )
+        res_sent = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [sentinel_tree],
+                "eval_data": [sentinel_tree],
+                "initial_artifacts": {
+                    "g": prompted_ctree_g_artifact(
+                        no_mention_sentinel=NO_MENTION_SENTINEL,
+                        recompression_rounds=1,
+                    )
+                },
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "no_mention_sentinel": NO_MENTION_SENTINEL,
+                    "recompression_rounds": 1,
+                    "prompt_template": "SCORE_DOC:\n{text}",
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "def16_sent"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        # Only 2 leaf calls hit HTTP; merge bypassed AND C2 recompress bypassed AND scalar readout bypassed!
+        assert len(srv.chat_requests) - calls_before == 2
+        sent_traces = _read_jsonl(res_sent.artifacts["tree_traces"][0])
+        recomp_nodes = [n for n in sent_traces[0]["nodes"] if n["call_kind"] == "recompress"]
+        assert len(recomp_nodes) == 1
+        assert recomp_nodes[0]["bypass"] == "sentinel_recompress_bypass"
+        assert recomp_nodes[0]["total_tokens"] == 0
+
+
+def test_def02_checkpoint_invalidated_on_prompt_and_policy_change(tmp_path: Path) -> None:
+    def responder(payload: dict[str, Any], _idx: int):
+        msgs = payload.get("messages") or []
+        full = " ".join(str(m.get("content", "")) for m in msgs)
+        if "V2_PROMPT" in full:
+            return _ok_completion("99.0", prompt_tokens=10, completion_tokens=3)
+        if "V1_PROMPT" in full:
+            return _ok_completion("42.0", prompt_tokens=10, completion_tokens=3)
+        if "V2_LEAF" in full:
+            return _ok_completion("Summary v2.", prompt_tokens=12, completion_tokens=4)
+        return _ok_completion("Summary v1.", prompt_tokens=12, completion_tokens=4)
+
+    tree = _make_balanced_trees(1, 2, split="test", prefix="ckpt_inv")[0]
+    ckpt_path = tmp_path / "shared_ckpt.jsonl"
+
+    with _MockOpenAIServer(responder) as srv:
+        r1 = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [tree],
+                "eval_data": [tree],
+                "initial_artifacts": {
+                    "g": prompted_ctree_g_artifact(
+                        role_prompt_policy={"custom_instruction": "V1_LEAF"}
+                    )
+                },
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "prompt_template": "V1_PROMPT\n{text}",
+                    "trace_checkpoint_path": str(ckpt_path),
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "v1"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        assert float(r1.scores[0]) == pytest.approx(42.0)
+        calls_after_v1 = len(srv.chat_requests)
+        assert calls_after_v1 == 4
+
+        # Changing prompt_template V1 -> V2 MUST invalidate checkpoint and hit server!
+        r2 = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [tree],
+                "eval_data": [tree],
+                "initial_artifacts": {
+                    "g": prompted_ctree_g_artifact(
+                        role_prompt_policy={"custom_instruction": "V1_LEAF"}
+                    )
+                },
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "prompt_template": "V2_PROMPT\n{text}",
+                    "trace_checkpoint_path": str(ckpt_path),
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "v2"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        assert float(r2.scores[0]) == pytest.approx(99.0)
+        assert len(srv.chat_requests) == calls_after_v1 + 4
+
+        # Changing role_prompt_policy custom_instruction MUST also invalidate checkpoint!
+        calls_before_v3 = len(srv.chat_requests)
+        treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [tree],
+                "eval_data": [tree],
+                "initial_artifacts": {
+                    "g": prompted_ctree_g_artifact(
+                        role_prompt_policy={"custom_instruction": "V2_LEAF"}
+                    )
+                },
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "prompt_template": "V2_PROMPT\n{text}",
+                    "trace_checkpoint_path": str(ckpt_path),
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "v3"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        assert len(srv.chat_requests) == calls_before_v3 + 4
+
+
+def test_def03_identity_full_doc_direct_single_http_call_under_default_audit_laws(
+    tmp_path: Path,
+) -> None:
+    def responder(_payload: dict[str, Any], _idx: int):
+        return _ok_completion("0.75", prompt_tokens=20, completion_tokens=4)
+
+    tree = _make_balanced_trees(1, 1, split="test", prefix="direct1")[0]
+    with _MockOpenAIServer(responder) as srv:
+        res = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "identity",
+                "train_data": [tree],
+                "eval_data": [tree],
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "output_dir": str(tmp_path / "direct_default_audit"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 1},
+            }
+        )
+        # Default audit_laws=True MUST make strictly 1 HTTP call (never 4x!),
+        # emit NO bogus C3_MERGE row on singleton L=1, and preserve _last_eval_traces!
+        assert len(srv.chat_requests) == 1
+        assert float(res.scores[0]) == pytest.approx(0.75)
+        by_kind = res.artifacts["evidence"]["local_laws"]["by_law_kind"]
+        assert "merge_preservation" not in by_kind
+        assert "leaf_preservation" in by_kind
+        assert res.artifacts["llm_telemetry"]["total_calls"] == 1
+
+
+def test_def04_extract_section_markdown_variants_and_def15_preamble_guard() -> None:
+    from treepo.methods._llm_tree import (
+        extract_section,
+        is_all_sections_no_mention,
+        is_no_mention,
+        try_sentinel_merge_bypass,
+    )
+
+    headers = ("Economic", "Social", "Immigration", "EU", "Environment", "Decentralization")
+
+    # Colon outside bold: **Header**:
+    bold_outside = (
+        "**Economic**: [NO_RELEVANT_MENTION]\n"
+        "**EU**: Deepen EU integration.\n"
+        "**Social**: [NO_RELEVANT_MENTION]"
+    )
+    econ = extract_section(bold_outside, "Economic", headers)
+    eu = extract_section(bold_outside, "EU", headers)
+    social = extract_section(bold_outside, "Social", headers)
+    assert econ == NO_MENTION_SENTINEL and is_no_mention(econ, NO_MENTION_SENTINEL)
+    assert eu == "Deepen EU integration."
+    assert social == NO_MENTION_SENTINEL
+
+    # Colon inside bold: **Header:**
+    bold_inside = "**Economic:** Cut corporate taxes.\n**EU:** [NO_RELEVANT_MENTION]"
+    assert extract_section(bold_inside, "Economic", headers) == "Cut corporate taxes."
+    assert extract_section(bold_inside, "EU", headers) == NO_MENTION_SENTINEL
+
+    # Markdown headings without colons: ## Header
+    md_headings = (
+        "## Economic\nExpand free markets.\n"
+        "### EU:\n[NO_RELEVANT_MENTION]\n"
+        "## Social\nProtect civil liberties."
+    )
+    assert extract_section(md_headings, "Economic", headers) == "Expand free markets."
+    assert extract_section(md_headings, "EU", headers) == NO_MENTION_SENTINEL
+    assert extract_section(md_headings, "Social", headers) == "Protect civil liberties."
+
+    # All-sentinel markdown **Header**: triggers lossless bypass preserving active sibling
+    all_empty_bold = "\n".join(f"**{h}**: {NO_MENTION_SENTINEL}" for h in headers)
+    assert is_all_sections_no_mention(all_empty_bold, headers, NO_MENTION_SENTINEL) is True
+    bypassed = try_sentinel_merge_bypass(
+        all_empty_bold, bold_outside, sentinel=NO_MENTION_SENTINEL, section_headers=headers
+    )
+    assert bypassed == (bold_outside, "left_no_mention_carry_right")
+
+    # DEF-15: Substantive unlabeled preamble before a sentinel header is NOT all-sentinel!
+    with_preamble = f"Strong pro-EU reform platform!\n**Economic**: {NO_MENTION_SENTINEL}"
+    assert is_all_sections_no_mention(with_preamble, headers, NO_MENTION_SENTINEL) is False
+
+
+def test_def05_exact_additive_merge_parse_error_fail_closed_and_scale_audit(
+    tmp_path: Path,
+) -> None:
+    def responder(payload: dict[str, Any], _idx: int):
+        user_txt = str((payload.get("messages") or [])[-1].get("content", ""))
+        if "BAD_LEAF" in user_txt:
+            return _ok_completion("NOT VALID JSON!!!", prompt_tokens=10, completion_tokens=5)
+        if "SCALE_ONE_A" in user_txt:
+            return _ok_completion(json.dumps({"n_right": 3, "n_left": 1, "n_total_coded": 4}))
+        return _ok_completion(json.dumps({"n_right": 4, "n_left": 0, "n_total_coded": 4}))
+
+    with _MockOpenAIServer(responder) as srv:
+        # (a) Unparseable leaf MUST fail-close doc to status="leaf_parse_error", prediction=None
+        bad_tree = build_balanced_tree_record(
+            tree_id="bad_dm",
+            leaves=["GOOD_LEAF", "BAD_LEAF"],
+            root_label=50.0,
+            metadata={"split": "test"},
+        )
+        res_bad = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [bad_tree],
+                "eval_data": [bad_tree],
+                "initial_artifacts": {"g": exact_additive_merge_g_artifact(scale=100.0)},
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "def05_bad"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        assert np.isnan(res_bad.scores[0])
+        traces = _read_jsonl(res_bad.artifacts["tree_traces"][0])
+        assert traces[0]["status"] == "leaf_parse_error"
+        assert traces[0]["prediction"] is None
+
+        # (b) scale=1.0 -> call_audit.jsonl reports prediction=0.5, error=0.0 (NOT 50.0!)
+        scale1_tree = build_balanced_tree_record(
+            tree_id="scale1_dm",
+            leaves=["SCALE_ONE_A", "SCALE_ONE_A"],
+            root_label=0.5,
+            metadata={"split": "test"},
+        )
+        res_s1 = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [scale1_tree],
+                "eval_data": [scale1_tree],
+                "initial_artifacts": {"g": exact_additive_merge_g_artifact(scale=1.0)},
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "audit_laws": True,
+                    "output_dir": str(tmp_path / "def05_scale1"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        assert float(res_s1.scores[0]) == pytest.approx(0.5)
+        audit_rows = _read_jsonl(res_s1.artifacts["call_audit_records"][0])
+        root_row = [r for r in audit_rows if r["is_root"]][0]
+        assert root_row["prediction"] == pytest.approx(0.5)
+        assert root_row["error"] == pytest.approx(0.0)
+
+
+def test_def06_chunk_and_average_and_readout_skip_overflow_no_crash(tmp_path: Path) -> None:
+    def responder(payload: dict[str, Any], _idx: int):
+        user_txt = str((payload.get("messages") or [])[-1].get("content", ""))
+        if "MAKE_HUGE_SUMMARY" in user_txt:
+            return _ok_completion("huge summary token " * 400, prompt_tokens=15, completion_tokens=50)
+        return _ok_completion("0.5", prompt_tokens=10, completion_tokens=3)
+
+    with _MockOpenAIServer(responder) as srv:
+        # 1. chunk_and_average_no_merge with oversized leaves under skip_overflow -> 0 HTTP calls, no crash!
+        big_leaves = build_balanced_tree_record(
+            tree_id="ov_avg",
+            leaves=["word " * 500, "word " * 500],
+            root_label=0.5,
+            metadata={"split": "test"},
+        )
+        res_avg = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [big_leaves],
+                "eval_data": [big_leaves],
+                "initial_artifacts": {"g": chunk_and_average_no_merge_g_artifact()},
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "max_context_tokens": 50,
+                    "prompt_overhead_tokens": 16,
+                    "truncation_policy": "skip_overflow",
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "def06_avg"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        assert len(srv.chat_requests) == 0
+        assert np.isnan(res_avg.scores[0])
+        assert res_avg.artifacts["llm_telemetry"]["overflow_count"] == 1
+        rj = json.loads(Path(res_avg.artifacts["results_json"]).read_text(encoding="utf-8"))
+        assert rj["cost"]["marginal_inference"]["overflow_count"] == 1
+
+        # 2. Oversized root summary hitting _score_state_with_f under skip_overflow -> no crash!
+        tiny_leaf_tree = build_balanced_tree_record(
+            tree_id="ov_readout",
+            leaves=["MAKE_HUGE_SUMMARY"],
+            root_label=0.5,
+            metadata={"split": "test"},
+        )
+        res_ro = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "train_data": [tiny_leaf_tree],
+                "eval_data": [tiny_leaf_tree],
+                "initial_artifacts": {"g": prompted_ctree_g_artifact()},
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "max_context_tokens": 200,
+                    "prompt_overhead_tokens": 32,
+                    "max_completion_tokens": 32,
+                    "truncation_policy": "skip_overflow",
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "def06_ro"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 1},
+            }
+        )
+        # 1 leaf call succeeded, then readout preflight skipped overflow with 0 f-calls!
+        assert len(srv.chat_requests) == 1
+        assert np.isnan(res_ro.scores[0])
+        assert res_ro.artifacts["llm_telemetry"]["overflow_count"] == 1
+
+
+def test_def07_dspy_empty_leaf_never_leaks_full_doc(tmp_path: Path) -> None:
+    seen_prompts: list[str] = []
+
+    class _SpyG:
+        def __call__(self, *, prompt: str, **_kw: Any):
+            seen_prompts.append(str(prompt))
+            return {"state": f"g_out({len(prompt)})"}
+
+    class _SpyF:
+        def __call__(self, *, state: str, **_kw: Any):
+            return "0.5"
+
+    secret_full_doc = "ENTIRE_SECRET_FULL_DOCUMENT_TEXT_DO_NOT_LEAK"
+    tree = build_balanced_tree_record(
+        tree_id="empty_leaves_doc",
+        leaves=["Substantive 0", "", "   ", "Substantive 3"],
+        text=secret_full_doc,
+        root_label=0.5,
+        metadata={"split": "test"},
+    )
+
+    # Without sentinel: empty leaves pass "" (NEVER secret_full_doc)
+    res_no_sent = treepo.fit(
+        {
+            "family": "dspy",
+            "g_mode": "fixed",
+            "train_data": [tree],
+            "eval_data": [tree],
+            "initial_artifacts": {"g": prompted_ctree_g_artifact()},
+            "backend_config": {
+                "optimizer": "none",
+                "f_program": _SpyF(),
+                "g_program": _SpyG(),
+                "audit_laws": False,
+                "output_dir": str(tmp_path / "def07_nosent"),
+            },
+            "axis": {"max_iterations": 0, "leaf_count": 4},
+        }
+    )
+    assert res_no_sent.status == "success"
+    assert all(secret_full_doc not in p for p in seen_prompts)
+
+    # With sentinel: empty leaves bypass directly as NO_MENTION_SENTINEL (0 calls for empty leaves!)
+    seen_prompts.clear()
+    res_sent = treepo.fit(
+        {
+            "family": "dspy",
+            "g_mode": "fixed",
+            "train_data": [tree],
+            "eval_data": [tree],
+            "initial_artifacts": {
+                "g": prompted_ctree_g_artifact(no_mention_sentinel=NO_MENTION_SENTINEL)
+            },
+            "backend_config": {
+                "optimizer": "none",
+                "no_mention_sentinel": NO_MENTION_SENTINEL,
+                "f_program": _SpyF(),
+                "g_program": _SpyG(),
+                "audit_laws": False,
+                "output_dir": str(tmp_path / "def07_sent"),
+            },
+            "axis": {"max_iterations": 0, "leaf_count": 4},
+        }
+    )
+    assert res_sent.status == "success"
+    assert all(secret_full_doc not in p for p in seen_prompts)
+    # Only 2 active leaves + 1 final active-active merge hit g_program (3 calls total!)
+    assert len(seen_prompts) == 3
+
+
+def test_def08_native_dspy_captures_real_tokens_and_retries_meta_refusal(tmp_path: Path) -> None:
+    dspy = pytest.importorskip("dspy")
+    mode = {"persistent": False}
+    refusal_fired = {"done": False}
+    refusal_msg = (
+        "It appears you provided two previous AI analyses rather than the original "
+        "manifesto; please paste the manifesto."
+    )
+
+    def responder(payload: dict[str, Any], _idx: int):
+        msgs = payload.get("messages") or []
+        sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+        user_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "user")
+        if "prediction_json" in sys_txt:
+            return _ok_completion(
+                "[[ ## prediction_json ## ]]\n0.6\n\n[[ ## completed ## ]]",
+                prompt_tokens=15,
+                completion_tokens=4,
+                cached_tokens=2,
+            )
+        if "TREEPO_G_CALL=merge" in user_txt:
+            if mode["persistent"]:
+                return _ok_completion(
+                    f"[[ ## state ## ]]\n{refusal_msg}\n\n[[ ## completed ## ]]",
+                    prompt_tokens=20,
+                    completion_tokens=12,
+                )
+            if not refusal_fired["done"] and "CORRECTION:" not in user_txt:
+                refusal_fired["done"] = True
+                return _ok_completion(
+                    f"[[ ## state ## ]]\n{refusal_msg}\n\n[[ ## completed ## ]]",
+                    prompt_tokens=20,
+                    completion_tokens=12,
+                )
+            return _ok_completion(
+                "[[ ## state ## ]]\nRecovered unified summary.\n\n[[ ## completed ## ]]",
+                prompt_tokens=24,
+                completion_tokens=7,
+            )
+        return _ok_completion(
+            "[[ ## state ## ]]\nLeaf summary.\n\n[[ ## completed ## ]]",
+            prompt_tokens=21,
+            completion_tokens=7,
+            cached_tokens=4,
+        )
+
+    tree = build_balanced_tree_record(
+        tree_id="dspy_tok_ref",
+        leaves=["left span", "right span"],
+        root_label=0.6,
+        metadata={"split": "test"},
+    )
+    with _MockOpenAIServer(responder) as srv:
+        # Case A: Real token telemetry + successful refusal retry recovery
+        res_ok = treepo.fit(
+            {
+                "family": "dspy",
+                "g_mode": "fixed",
+                "train_data": [tree],
+                "eval_data": [tree],
+                "initial_artifacts": {"g": prompted_ctree_g_artifact()},
+                "backend_config": {
+                    "optimizer": "none",
+                    "f_program": dspy.Predict("state -> prediction_json"),
+                    "g_program": dspy.Predict("prompt -> state"),
+                    "lm_config": {
+                        "model": "openai/mock-model",
+                        "api_base": srv.base_url,
+                        "api_key": "EMPTY",
+                        "cache": False,
+                    },
+                    "max_refusal_retries": 2,
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "def08_ok"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        tel = res_ok.artifacts["llm_telemetry"]
+        # 2 leaves (21/7 each) + 2 merge attempts (20/12 + 24/7) + 1 f readout (15/4) = 101 prompt, 37 completion
+        assert tel["prompt_tokens"] == 101
+        assert tel["completion_tokens"] == 37
+        assert tel["total_tokens"] == 138
+        assert tel["cached_input_tokens"] >= 10
+        assert tel["meta_refusal_retries"] == 1
+        assert tel["meta_refusal_detected_count"] == 0
+        assert float(res_ok.scores[0]) == pytest.approx(0.6)
+
+        # Case B: Persistent refusal exhausts retries and fails-closed (status="meta_refusal", pred=None)
+        mode["persistent"] = True
+        res_fail = treepo.fit(
+            {
+                "family": "dspy",
+                "g_mode": "fixed",
+                "train_data": [tree],
+                "eval_data": [tree],
+                "initial_artifacts": {"g": prompted_ctree_g_artifact()},
+                "backend_config": {
+                    "optimizer": "none",
+                    "f_program": dspy.Predict("state -> prediction_json"),
+                    "g_program": dspy.Predict("prompt -> state"),
+                    "lm_config": {
+                        "model": "openai/mock-model",
+                        "api_base": srv.base_url,
+                        "api_key": "EMPTY",
+                        "cache": False,
+                    },
+                    "max_refusal_retries": 2,
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "def08_fail"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+        assert res_fail.artifacts["llm_telemetry"]["meta_refusal_retries"] == 2
+        assert res_fail.artifacts["llm_telemetry"]["meta_refusal_detected_count"] == 1
+        assert np.isnan(res_fail.scores[0])
+        traces_fail = _read_jsonl(res_fail.artifacts["tree_traces"][0])
+        assert traces_fail[0]["status"] == "meta_refusal"
+        assert traces_fail[0]["prediction"] is None
+
+
+# ---------------------------------------------------------------------------
 # Category D: Fresh-Subprocess Import Laziness
 # ---------------------------------------------------------------------------
 

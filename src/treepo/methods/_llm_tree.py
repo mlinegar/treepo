@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -373,8 +373,23 @@ def is_no_mention(text: str, sentinel: str | None) -> bool:
     return cleaned == target
 
 
+def _section_header_group_regex(header_pattern: str) -> str:
+    """Match a markdown/plain section header without matching plain inline prose."""
+
+    return (
+        rf"(?:[-*][ \t]+)?"
+        rf"(?:#+[ \t]+(?:\*\*)?(?:{header_pattern})(?:\*\*)?[ \t]*:?[ \t]*(?:\n|$|[ \t]+)"
+        rf"|(?:\*\*)(?:{header_pattern}):?(?:\*\*)[ \t]*:?[ \t]*"
+        rf"|(?:{header_pattern})[ \t]*:[ \t]*)"
+    )
+
+
 def extract_section(text: str, header: str, all_headers: Sequence[str]) -> str:
-    """Extract a named ``HEADER:`` section from a multi-section summary."""
+    """Extract a named section from a multi-section summary.
+
+    Supports ``Header:``, ``**Header:**``, ``**Header**:``, ``## Header``,
+    ``### Header:``, and bulleted variants without cross-section leakage.
+    """
 
     body = str(text or "")
     if not body.strip() or not header:
@@ -383,10 +398,13 @@ def extract_section(text: str, header: str, all_headers: Sequence[str]) -> str:
     target = str(header).strip()
     if target not in headers:
         headers.append(target)
-    other_pattern = "|".join(re.escape(h) for h in headers)
+    # Longest headers first so prefix headers cannot steal longer matches.
+    ordered_headers = sorted(dict.fromkeys(headers), key=len, reverse=True)
+    other_pattern = "|".join(re.escape(h) for h in ordered_headers)
+    open_hdr = _section_header_group_regex(re.escape(target))
+    next_hdr = _section_header_group_regex(other_pattern)
     pattern = re.compile(
-        rf"(?:^|\n)\s*(?:\*\*|#+\s*)?{re.escape(target)}\s*:?\s*(?:\*\*)?\s*(.*?)"
-        rf"(?=(?:\n\s*(?:\*\*|#+\s*)?(?:{other_pattern})\s*:)|\Z)",
+        rf"(?:^|\n)[ \t]*{open_hdr}(.*?)(?=(?:\n[ \t]*{next_hdr})|\Z)",
         re.I | re.S,
     )
     match = pattern.search(body)
@@ -407,9 +425,21 @@ def is_all_sections_no_mention(
     headers = [str(h).strip() for h in section_headers if str(h).strip()]
     if not headers:
         return False
+    body = str(text or "")
+    ordered_headers = sorted(dict.fromkeys(headers), key=len, reverse=True)
+    any_hdr_pat = re.compile(
+        rf"(?:^|\n)[ \t]*{_section_header_group_regex('|'.join(re.escape(h) for h in ordered_headers))}",
+        re.I,
+    )
+    first_match = any_hdr_pat.search(body)
+    if first_match is None:
+        return False
+    preamble = body[: first_match.start()].strip()
+    if preamble and not is_no_mention(preamble, sentinel) and not re.fullmatch(r"[-=*_\s]+", preamble):
+        return False
     found_any = False
     for header in headers:
-        section = extract_section(text, header, headers)
+        section = extract_section(body, header, headers)
         if not section:
             continue
         found_any = True
@@ -584,7 +614,15 @@ def parse_delta_mass_json(text: str) -> dict[str, float] | None:
                 mass = max(0.0, float(obj["mass"]))
                 n_right = float(obj.get("n_right", max(0.0, delta)))
                 n_left = float(obj.get("n_left", max(0.0, -delta)))
-                return {"delta": delta, "mass": mass, "n_right": n_right, "n_left": n_left}
+                out: dict[str, float] = {
+                    "delta": delta,
+                    "mass": mass,
+                    "n_right": n_right,
+                    "n_left": n_left,
+                }
+                if obj.get("rile") is not None:
+                    out["rile"] = float(obj["rile"])
+                return out
             except (TypeError, ValueError):
                 continue
         if "n_right" in obj and "n_left" in obj:
@@ -593,28 +631,31 @@ def parse_delta_mass_json(text: str) -> dict[str, float] | None:
                 n_left = max(0.0, float(obj["n_left"]))
                 raw_mass = obj.get("n_total_coded", obj.get("mass", n_right + n_left))
                 mass = max(n_right + n_left, float(raw_mass))
-                return {
+                out = {
                     "delta": n_right - n_left,
                     "mass": mass,
                     "n_right": n_right,
                     "n_left": n_left,
                 }
+                if obj.get("rile") is not None:
+                    out["rile"] = float(obj["rile"])
+                return out
             except (TypeError, ValueError):
                 continue
     return None
 
 
 def combine_delta_mass(left_json: str, right_json: str, *, scale: float = 100.0) -> str:
-    """Exact additive merge of two ``(delta, mass)`` JSON states (zero C3 error)."""
+    """Exact additive merge of two ``(delta, mass)`` JSON states (zero C3 error).
+
+    Fails closed (returns ``""``) if either child state failed to parse, so an
+    unparseable leaf is never silently coerced into zero counts.
+    """
 
     left = parse_delta_mass_json(left_json)
     right = parse_delta_mass_json(right_json)
-    if left is None and right is None:
+    if left is None or right is None:
         return ""
-    if left is None:
-        left = {"delta": 0.0, "mass": 0.0, "n_right": 0.0, "n_left": 0.0}
-    if right is None:
-        right = {"delta": 0.0, "mass": 0.0, "n_right": 0.0, "n_left": 0.0}
     delta = float(left["delta"]) + float(right["delta"])
     mass = float(left["mass"]) + float(right["mass"])
     n_right = float(left["n_right"]) + float(right["n_right"])
@@ -1040,12 +1081,16 @@ def build_call_audit_records(
                 oracle_target = rec.root_label
 
             node_pred: Any = trace.prediction if node.is_root else None
-            if node_pred is None and node.bypass == "exact_additive_merge" or (
-                node.text_summary.startswith("{") and '"rile"' in node.text_summary
+            if node_pred is None and (
+                node.bypass == "exact_additive_merge"
+                or (node.text_summary.startswith("{") and '"rile"' in node.text_summary)
             ):
                 parsed_dm = parse_delta_mass_json(node.text_summary)
-                if parsed_dm is not None and parsed_dm["mass"] > 0.0:
-                    node_pred = 100.0 * parsed_dm["delta"] / parsed_dm["mass"]
+                if parsed_dm is not None:
+                    if parsed_dm.get("rile") is not None:
+                        node_pred = float(parsed_dm["rile"])
+                    elif parsed_dm["mass"] > 0.0:
+                        node_pred = 100.0 * parsed_dm["delta"] / parsed_dm["mass"]
 
             error_val: float | None = None
             if (
@@ -1593,6 +1638,9 @@ def execute_llm_trees(
         override_node_id: str | None = None,
         override_call_kind: str | None = None,
         override_child_ids: tuple[str, ...] | None = None,
+        override_height: int | None = None,
+        override_depth: int | None = None,
+        override_is_root: bool | None = None,
         plan_nodes: Sequence[_PlannedNode],
     ) -> NodeCallTrace:
         text = str(outcome.text or "")
@@ -1604,10 +1652,10 @@ def execute_llm_trees(
         )
         return NodeCallTrace(
             node_id=override_node_id or node.node_id,
-            height=node.height,
-            depth=node.depth,
+            height=node.height if override_height is None else int(override_height),
+            depth=node.depth if override_depth is None else int(override_depth),
             call_kind=override_call_kind or node.call_kind,
-            is_root=node.is_root,
+            is_root=node.is_root if override_is_root is None else bool(override_is_root),
             child_ids=child_ids,
             char_start=node.char_start,
             char_end=node.char_end,
@@ -1627,6 +1675,39 @@ def execute_llm_trees(
             error=outcome.error,
         )
 
+    def _assemble_ordered_nodes(state: _DocExecutionState) -> tuple[tuple[NodeCallTrace, ...], str]:
+        base_nodes = [n for n in state.node_traces if n is not None]
+        recomp_nodes = list(state.recompress_traces)
+        n_recomp = len(recomp_nodes)
+        if n_recomp == 0:
+            root_id = state.plan[state.root_index].node_id
+            return tuple(base_nodes), root_id
+        # Shift prior tree depths down by n_recomp and clear is_root on every
+        # pre-final node so strictly ONE node (the final recompress node) is root.
+        shifted_base = [
+            replace(n, depth=int(n.depth) + n_recomp, is_root=False)
+            for n in base_nodes
+        ]
+        root_height = int(state.plan[state.root_index].height)
+        shifted_recomp = [
+            replace(
+                r_node,
+                height=root_height + r_idx + 1,
+                depth=n_recomp - 1 - r_idx,
+                is_root=(r_idx == n_recomp - 1),
+            )
+            for r_idx, r_node in enumerate(recomp_nodes)
+        ]
+        ordered = tuple(shifted_base + shifted_recomp)
+        return ordered, ordered[-1].node_id
+
+    def _is_sentinel_summary(text: str) -> bool:
+        if not no_mention_sentinel:
+            return False
+        if section_headers:
+            return is_all_sections_no_mention(text, section_headers, no_mention_sentinel)
+        return is_no_mention(text, no_mention_sentinel)
+
     def _finalize_doc(
         state: _DocExecutionState,
         *,
@@ -1635,9 +1716,7 @@ def execute_llm_trees(
         status: str,
         error: str | None,
     ) -> TreeExecutionTrace:
-        nodes_ordered = tuple(
-            [n for n in state.node_traces if n is not None] + list(state.recompress_traces)
-        )
+        nodes_ordered, resolved_root_node_id = _assemble_ordered_nodes(state)
         leaf_count = sum(1 for n in state.plan if n.call_kind == "leaf")
         merge_count = sum(1 for n in state.plan if n.call_kind == "merge")
         recomp_count = sum(
@@ -1667,7 +1746,6 @@ def execute_llm_trees(
             int(c.get("meta_refusal_retries") or 0) for c in readout_calls
         )
         lengths = [n.summary_token_len for n in nodes_ordered if n.summary_token_len > 0 or n.text_summary]
-        root_node = state.plan[state.root_index]
         trace = TreeExecutionTrace(
             tree_id=state.tree_id,
             doc_id=state.doc_id,
@@ -1675,7 +1753,7 @@ def execute_llm_trees(
             leaf_count=leaf_count,
             merge_count=merge_count,
             recompression_count=recomp_count,
-            root_node_id=root_node.node_id,
+            root_node_id=resolved_root_node_id,
             root_summary=state.current_root_summary,
             pre_recompression_root_summary=state.pre_recompression_root_summary,
             prediction=prediction,
@@ -1808,18 +1886,29 @@ def execute_llm_trees(
                     if r_idx == 0
                     else f"{root_node.node_id}__recompress_{r_idx}"
                 )
-                r_outcome = recompress_fn(idx, root_node, state.current_root_summary, r_idx, state.tree)
+                if _is_sentinel_summary(state.current_root_summary):
+                    r_outcome = CallExecutionOutcome(
+                        text=state.current_root_summary,
+                        bypass="sentinel_recompress_bypass",
+                    )
+                else:
+                    r_outcome = recompress_fn(
+                        idx, root_node, state.current_root_summary, r_idx, state.tree
+                    )
                 r_trace = _make_node_trace(
                     root_node,
                     r_outcome,
                     override_node_id=f"{root_node.node_id}__recompress_{r_idx + 1}",
                     override_call_kind="recompress",
                     override_child_ids=(prev_id,),
+                    override_height=root_node.height + r_idx + 1,
+                    override_depth=state.recompression_rounds - 1 - r_idx,
+                    override_is_root=(r_idx == state.recompression_rounds - 1),
                     plan_nodes=state.plan,
                 )
                 state.recompress_traces.append(r_trace)
                 state.current_root_summary = r_trace.text_summary
-            all_nodes = tuple([n for n in state.node_traces if n is not None] + state.recompress_traces)
+            all_nodes, _ = _assemble_ordered_nodes(state)
             pred, r_calls, status, err = readout_fn(
                 idx, state.tree, state.current_root_summary, all_nodes
             )
@@ -1840,9 +1929,7 @@ def execute_llm_trees(
     with ThreadPoolExecutor(max_workers=workers) as executor:
 
         def submit_readout(state: _DocExecutionState) -> None:
-            all_nodes = tuple(
-                [n for n in state.node_traces if n is not None] + list(state.recompress_traces)
-            )
+            all_nodes, _ = _assemble_ordered_nodes(state)
             fut = executor.submit(
                 readout_fn,
                 state.tree_idx,
@@ -1853,12 +1940,37 @@ def execute_llm_trees(
             in_flight[fut] = ("readout", state.tree_idx, -1)
 
         def submit_recompress_or_readout(state: _DocExecutionState) -> None:
-            if (
+            while (
                 recompress_fn is not None
                 and state.completed_recompression_rounds < state.recompression_rounds
             ):
                 r_idx = state.completed_recompression_rounds
                 root_node = state.plan[state.root_index]
+                if _is_sentinel_summary(state.current_root_summary):
+                    prev_id = (
+                        root_node.node_id
+                        if r_idx == 0
+                        else f"{root_node.node_id}__recompress_{r_idx}"
+                    )
+                    r_outcome = CallExecutionOutcome(
+                        text=state.current_root_summary,
+                        bypass="sentinel_recompress_bypass",
+                    )
+                    r_trace = _make_node_trace(
+                        root_node,
+                        r_outcome,
+                        override_node_id=f"{root_node.node_id}__recompress_{r_idx + 1}",
+                        override_call_kind="recompress",
+                        override_child_ids=(prev_id,),
+                        override_height=root_node.height + r_idx + 1,
+                        override_depth=state.recompression_rounds - 1 - r_idx,
+                        override_is_root=(r_idx == state.recompression_rounds - 1),
+                        plan_nodes=state.plan,
+                    )
+                    state.recompress_traces.append(r_trace)
+                    state.current_root_summary = r_trace.text_summary
+                    state.completed_recompression_rounds += 1
+                    continue
                 fut = executor.submit(
                     recompress_fn,
                     state.tree_idx,
@@ -1868,8 +1980,8 @@ def execute_llm_trees(
                     state.tree,
                 )
                 in_flight[fut] = ("recompress", state.tree_idx, r_idx)
-            else:
-                submit_readout(state)
+                return
+            submit_readout(state)
 
         def on_node_completed(state: _DocExecutionState, node_idx: int) -> None:
             cursor = node_idx
@@ -1969,6 +2081,9 @@ def execute_llm_trees(
                         override_node_id=f"{root_node.node_id}__recompress_{payload_idx + 1}",
                         override_call_kind="recompress",
                         override_child_ids=(prev_id,),
+                        override_height=root_node.height + payload_idx + 1,
+                        override_depth=state.recompression_rounds - 1 - payload_idx,
+                        override_is_root=(payload_idx == state.recompression_rounds - 1),
                         plan_nodes=state.plan,
                     )
                     state.recompress_traces.append(r_trace)
