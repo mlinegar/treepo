@@ -9,6 +9,7 @@ credentials or a provider SDK object.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -33,6 +34,38 @@ _SECRET_FIELD_NAMES = frozenset(
 )
 
 
+def _validate_json_value(value: Any, *, name: str) -> Any:
+    tv = type(value)
+    if tv is str or tv is int or tv is bool or value is None:
+        return value
+    if tv is float:
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must contain only finite JSON values")
+        return value
+    if tv is dict:
+        return {
+            (k if type(k) is str else str(k)): _validate_json_value(v, name=name)
+            for k, v in value.items()
+        }
+    if tv is list or tv is tuple:
+        return [_validate_json_value(v, name=name) for v in value]
+    coerced = jsonable(value)
+    if coerced is not value:
+        return _validate_json_value(coerced, name=name)
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} must contain only finite JSON values")
+        return fval
+    if isinstance(value, str):
+        return str(value)
+    raise ValueError(f"{name} must contain only finite JSON values")
+
+
 def validate_json_object(value: Any, *, name: str = "value") -> dict[str, Any]:
     """Return a detached, strictly JSON-serializable object.
 
@@ -41,17 +74,20 @@ def validate_json_object(value: Any, *, name: str = "value") -> dict[str, Any]:
     non-finite numbers, and values unsupported by JSON are rejected.
     """
 
+    if type(value) is dict:
+        if not value:
+            return {}
+        return {
+            (k if type(k) is str else str(k)): _validate_json_value(v, name=name)
+            for k, v in value.items()
+        }
     normalized = jsonable(value)
     if not isinstance(normalized, Mapping):
         raise TypeError(f"{name} must be a JSON object, got {type(normalized).__name__}")
-    try:
-        encoded = json.dumps(normalized, allow_nan=False, sort_keys=True, separators=(",", ":"))
-        decoded = json.loads(encoded)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must contain only finite JSON values") from exc
-    if not isinstance(decoded, dict):  # pragma: no cover - guarded by the mapping check
-        raise TypeError(f"{name} must be a JSON object")
-    return decoded
+    return {
+        (k if type(k) is str else str(k)): _validate_json_value(v, name=name)
+        for k, v in normalized.items()
+    }
 
 
 def parse_json_object(value: Any, *, name: str = "output") -> dict[str, Any]:
@@ -344,7 +380,9 @@ class JSONResultRecord:
 
 
 def _artifact_metadata(value: Any, *, name: str) -> dict[str, Any]:
-    metadata = validate_json_object(value or {}, name=name)
+    if value is None or (type(value) is dict and not value):
+        return {}
+    metadata = validate_json_object(value, name=name)
     _reject_secret_fields(metadata, name=name)
     return metadata
 

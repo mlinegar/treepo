@@ -26,7 +26,7 @@ import gzip
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -611,6 +611,134 @@ def empirical_bernstein_ucl(
     return float(min(bound, mean_val + margin))
 
 
+_WSR_ETAS = np.concatenate(
+    [np.geomspace(1e-3, 0.95, 24), np.array([0.99, 1.0], dtype=float)]
+)
+_WSR_ETAS_COL = _WSR_ETAS[:, None]
+_WSR_WEIGHTS = np.full(_WSR_ETAS.size, 0.75 / (_WSR_ETAS.size - 1), dtype=float)
+_WSR_WEIGHTS[-1] = 0.25
+_WSR_LOG_W = np.log(_WSR_WEIGHTS)
+
+
+def _brent_upper_root(
+    fn: Callable[[float], float],
+    lo: float,
+    hi: float,
+    f_lo: float,
+    f_hi: float,
+    *,
+    tol: float = 1e-14,
+    max_iter: int = 100,
+) -> float:
+    """Return conservative upper bracket ``hi`` for root of monotone ``fn(m) = 0``.
+
+    Invariant: ``fn(lo) < 0 <= fn(hi)`` throughout. Falls back to bisection while
+    either endpoint is non-finite (``+/-inf``) and uses Dekker--Brent inverse
+    quadratic / secant interpolation once both endpoints are finite.
+    """
+    a = lo
+    fa = f_lo
+    b = hi
+    fb = f_hi
+
+    # Bisect until both bracket endpoints have finite values so interpolation
+    # never sees NaN/Inf arithmetic.
+    iters = 0
+    while (not math.isfinite(fa) or not math.isfinite(fb)) and iters < max_iter:
+        if (b - a) <= tol * max(1.0, abs(b)):
+            return b
+        mid = 0.5 * (a + b)
+        if mid == a or mid == b:
+            return b
+        fm = fn(mid)
+        iters += 1
+        if fm >= 0.0:
+            b, fb = mid, fm
+        else:
+            a, fa = mid, fm
+
+    if not math.isfinite(fa) or not math.isfinite(fb):
+        return b
+
+    # Maintain strict monotone bracket [lo_b, hi_b] with f(lo_b) < 0 <= f(hi_b)
+    # alongside Brent's (a_b, b_b, c_b) iterates.
+    lo_b, hi_b = a, b
+    c, fc = a, fa
+    d = b - a
+    e = d
+
+    while iters < max_iter:
+        if (fb > 0.0 and fc > 0.0) or (fb < 0.0 and fc < 0.0):
+            c, fc = a, fa
+            d = e = b - a
+        if abs(fc) < abs(fb):
+            a, fa = b, fb
+            b, fb = c, fc
+            c, fc = a, fa
+
+        tol1 = 2.0 * 2.220446049250313e-16 * abs(b) + 0.5 * tol
+        xm = 0.5 * (c - b)
+        if abs(xm) <= tol1 or (hi_b - lo_b) <= tol * max(1.0, abs(hi_b)) or fb == 0.0:
+            return hi_b
+
+        if abs(e) >= tol1 and abs(fa) > abs(fb):
+            s = fb / fa
+            if a == c:
+                p = 2.0 * xm * s
+                q = 1.0 - s
+            else:
+                q_ratio = fa / fc
+                r_ratio = fb / fc
+                p = s * (
+                    2.0 * xm * q_ratio * (q_ratio - r_ratio)
+                    - (b - a) * (r_ratio - 1.0)
+                )
+                q = (q_ratio - 1.0) * (r_ratio - 1.0) * (s - 1.0)
+            if p > 0.0:
+                q = -q
+            else:
+                p = -p
+            if 2.0 * p < min(3.0 * xm * q - abs(tol1 * q), abs(e * q)):
+                e = d
+                d = p / q
+            else:
+                d = xm
+                e = d
+        else:
+            d = xm
+            e = d
+
+        a, fa = b, fb
+        if abs(d) > tol1:
+            b = b + d
+        else:
+            b = b + (tol1 if xm > 0.0 else -tol1)
+
+        # Keep probe strictly inside (lo_b, hi_b)
+        if not (lo_b < b < hi_b):
+            b = 0.5 * (lo_b + hi_b)
+            d = e = b - a
+            if b == lo_b or b == hi_b:
+                return hi_b
+
+        fb = fn(b)
+        iters += 1
+        if fb >= 0.0:
+            if b < hi_b:
+                hi_b = b
+        else:
+            if b > lo_b:
+                lo_b = b
+        if not math.isfinite(fb):
+            # Re-bracket cleanly if probe landed in a singular region
+            a, fa = lo_b, fn(lo_b)
+            b, fb = hi_b, fn(hi_b)
+            c, fc = a, fa
+            d = e = b - a
+
+    return hi_b
+
+
 def wsr_betting_ucl(
     values: Sequence[float],
     upper_bound: float,
@@ -649,71 +777,108 @@ def wsr_betting_ucl(
     if np.all(x >= 1.0 - 1e-15):
         return bound
 
-    etas = np.concatenate(
-        [np.geomspace(1e-3, 0.95, 24), np.array([0.99, 1.0], dtype=float)]
-    )
-    weights = np.full(etas.size, 0.75 / (etas.size - 1), dtype=float)
-    weights[-1] = 0.25
-    log_w = np.log(weights)
     thresh = math.log(1.0 / alpha)
+    sum_x = float(np.sum(x))
+    n_etas = _WSR_ETAS.size
 
     if population_size is not None:
         pop_n = int(population_size)
-        det_hi = min(1.0, (float(np.sum(x)) + float(pop_n - n)) / float(pop_n))
+        det_hi = min(1.0, (sum_x + float(pop_n - n)) / float(pop_n))
         s_prev = np.concatenate([[0.0], np.cumsum(x[:-1])])
-        rem = (pop_n - np.arange(n)).astype(float)
-    else:
-        pop_n = 0
-        det_hi = 1.0
-        s_prev = None
-        rem = None
+        inv_rem = 1.0 / (pop_n - np.arange(n)).astype(float)
+        x_lt_one = x < 1.0 - 1e-15
+        buf = np.empty((n_etas, n), dtype=float)
+        pop_minus_n_tol = float(pop_n - n) + 1e-15
 
-    def _log_wealth(m: float) -> float:
-        if m >= det_hi:
-            return float("inf")
-        if population_size is None:
-            lam = etas[:, None] / max(1.0 - m, 1e-15)
-            factors = 1.0 + lam * (m - x[None, :])
-        else:
-            assert s_prev is not None and rem is not None
-            if pop_n * m - float(np.sum(x)) > float(pop_n - n) + 1e-15:
+        def _log_wealth(m: float) -> float:
+            if m >= det_hi:
                 return float("inf")
-            mu_t = (pop_n * m - s_prev) / rem
-            if np.any(mu_t > 1.0 + 1e-15):
+            if pop_n * m - sum_x > pop_minus_n_tol:
                 return float("inf")
-            if np.any(mu_t < -1e-15):
+            mu_t = (pop_n * m - s_prev) * inv_rem
+            if float(mu_t.max()) > 1.0 + 1e-15:
+                return float("inf")
+            if float(mu_t.min()) < -1e-15:
                 return float("-inf")
-            mu_t = np.clip(mu_t, 0.0, 1.0)
-            if np.any((mu_t >= 1.0 - 1e-15) & (x < 1.0 - 1e-15)):
+            np.clip(mu_t, 0.0, 1.0, out=mu_t)
+            if np.any((mu_t >= 1.0 - 1e-15) & x_lt_one):
                 return float("inf")
-            denom = np.maximum(1.0 - mu_t, 1e-15)
-            lam = etas[:, None] / denom[None, :]
-            factors = 1.0 + lam * (mu_t[None, :] - x[None, :])
+            inv_denom = 1.0 / np.maximum(1.0 - mu_t, 1e-15)
+            scaled_diff = (mu_t - x) * inv_denom
+            np.multiply(_WSR_ETAS_COL, scaled_diff[None, :], out=buf)
+            np.add(buf, 1.0, out=buf)
+            if float(buf.min()) < -1e-12:
+                return float("-inf")
+            np.maximum(buf, 0.0, out=buf)
+            with np.errstate(divide="ignore"):
+                np.log(buf, out=buf)
+            log_prod = np.sum(buf, axis=1)
+            log_prod += _WSR_LOG_W
+            mx = float(np.max(log_prod))
+            if not math.isfinite(mx):
+                return mx
+            return float(mx + math.log(float(np.sum(np.exp(log_prod - mx)))))
+    else:
+        det_hi = 1.0
+        counts_f: Optional[np.ndarray] = None
+        if n >= 32:
+            x_u, counts_u = np.unique(x, return_counts=True)
+            if x_u.size * 2 < n:
+                x_row = x_u[None, :]
+                counts_f = counts_u.astype(float)
+            else:
+                x_row = x[None, :]
+        else:
+            x_row = x[None, :]
+        buf = np.empty((n_etas, x_row.shape[1]), dtype=float)
 
-        if np.any(factors < -1e-12):
-            return float("-inf")
-        factors = np.maximum(factors, 0.0)
-        with np.errstate(divide="ignore"):
-            log_f = np.log(factors)
-        log_prod = np.sum(log_f, axis=1) + log_w
-        mx = float(np.max(log_prod))
-        if not math.isfinite(mx):
-            return mx
-        return float(mx + math.log(float(np.sum(np.exp(log_prod - mx)))))
+        def _log_wealth(m: float) -> float:
+            if m >= det_hi:
+                return float("inf")
+            lam = _WSR_ETAS_COL * (1.0 / max(1.0 - m, 1e-15))
+            diff = m - x_row
+            np.multiply(lam, diff, out=buf)
+            np.add(buf, 1.0, out=buf)
+            if float(buf.min()) < -1e-12:
+                return float("-inf")
+            np.maximum(buf, 0.0, out=buf)
+            with np.errstate(divide="ignore"):
+                np.log(buf, out=buf)
+            if counts_f is not None:
+                log_prod = buf @ counts_f
+            else:
+                log_prod = np.sum(buf, axis=1)
+            log_prod += _WSR_LOG_W
+            mx = float(np.max(log_prod))
+            if not math.isfinite(mx):
+                return mx
+            return float(mx + math.log(float(np.sum(np.exp(log_prod - mx)))))
 
-    lo = float(np.mean(x))
+    lo = sum_x / float(n)
     hi = det_hi
     if hi <= lo + 1e-15:
         return float(min(bound, hi * bound))
-    if _log_wealth(hi - 1e-12) < thresh:
+
+    hi_probe = hi - 1e-12
+    if hi_probe <= lo:
+        hi_probe = 0.5 * (lo + hi)
+    f_hi_probe = _log_wealth(hi_probe) - thresh
+    if f_hi_probe < 0.0:
         return float(min(bound, hi * bound))
-    for _ in range(64):
-        mid = 0.5 * (lo + hi)
-        if _log_wealth(mid) >= thresh:
-            hi = mid
-        else:
-            lo = mid
-    return float(min(bound, hi * bound))
+
+    f_lo = _log_wealth(lo) - thresh
+    if f_lo >= 0.0:
+        return float(min(bound, lo * bound))
+
+    root_hi = _brent_upper_root(
+        lambda m: _log_wealth(m) - thresh,
+        lo,
+        hi_probe,
+        f_lo,
+        f_hi_probe,
+        tol=1e-14,
+    )
+    return float(min(bound, root_hi * bound))
 
 
 def zero_failure_minimax_floor(

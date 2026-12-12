@@ -20,12 +20,15 @@ Key guarantees:
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
+import queue
 import re
 import threading
 import time
@@ -384,6 +387,30 @@ def _section_header_group_regex(header_pattern: str) -> str:
     )
 
 
+_PREAMBLE_RULE_RE = re.compile(r"[-=*_\s]+")
+
+
+@lru_cache(maxsize=256)
+def _compiled_extract_section_re(
+    target: str, ordered_headers: tuple[str, ...]
+) -> re.Pattern[str]:
+    other_pattern = "|".join(re.escape(h) for h in ordered_headers)
+    open_hdr = _section_header_group_regex(re.escape(target))
+    next_hdr = _section_header_group_regex(other_pattern)
+    return re.compile(
+        rf"(?:^|\n)[ \t]*{open_hdr}(.*?)(?=(?:\n[ \t]*{next_hdr})|\Z)",
+        re.I | re.S,
+    )
+
+
+@lru_cache(maxsize=256)
+def _compiled_any_section_re(ordered_headers: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?:\A|(?<=\n))[ \t]*{_section_header_group_regex('|'.join(re.escape(h) for h in ordered_headers))}",
+        re.I,
+    )
+
+
 def extract_section(text: str, header: str, all_headers: Sequence[str]) -> str:
     """Extract a named section from a multi-section summary.
 
@@ -399,14 +426,8 @@ def extract_section(text: str, header: str, all_headers: Sequence[str]) -> str:
     if target not in headers:
         headers.append(target)
     # Longest headers first so prefix headers cannot steal longer matches.
-    ordered_headers = sorted(dict.fromkeys(headers), key=len, reverse=True)
-    other_pattern = "|".join(re.escape(h) for h in ordered_headers)
-    open_hdr = _section_header_group_regex(re.escape(target))
-    next_hdr = _section_header_group_regex(other_pattern)
-    pattern = re.compile(
-        rf"(?:^|\n)[ \t]*{open_hdr}(.*?)(?=(?:\n[ \t]*{next_hdr})|\Z)",
-        re.I | re.S,
-    )
+    ordered_headers = tuple(sorted(dict.fromkeys(headers), key=len, reverse=True))
+    pattern = _compiled_extract_section_re(target, ordered_headers)
     match = pattern.search(body)
     if match is None:
         return ""
@@ -426,20 +447,20 @@ def is_all_sections_no_mention(
     if not headers:
         return False
     body = str(text or "")
-    ordered_headers = sorted(dict.fromkeys(headers), key=len, reverse=True)
-    any_hdr_pat = re.compile(
-        rf"(?:^|\n)[ \t]*{_section_header_group_regex('|'.join(re.escape(h) for h in ordered_headers))}",
-        re.I,
-    )
-    first_match = any_hdr_pat.search(body)
-    if first_match is None:
+    ordered_headers = tuple(sorted(dict.fromkeys(headers), key=len, reverse=True))
+    any_hdr_pat = _compiled_any_section_re(ordered_headers)
+    matches = list(any_hdr_pat.finditer(body))
+    if not matches:
         return False
-    preamble = body[: first_match.start()].strip()
-    if preamble and not is_no_mention(preamble, sentinel) and not re.fullmatch(r"[-=*_\s]+", preamble):
+    preamble = body[: matches[0].start()].strip()
+    if preamble and not is_no_mention(preamble, sentinel) and not _PREAMBLE_RULE_RE.fullmatch(preamble):
         return False
     found_any = False
-    for header in headers:
-        section = extract_section(body, header, headers)
+    n_matches = len(matches)
+    body_len = len(body)
+    for idx, match in enumerate(matches):
+        end_pos = matches[idx + 1].start() if idx + 1 < n_matches else body_len
+        section = body[match.end() : end_pos].strip()
         if not section:
             continue
         found_any = True
@@ -1119,38 +1140,47 @@ def build_call_audit_records(
                     eligible = all(bool(flag) for flag in child_flags)
                     first_exit_v = 1 if (eligible and not sufficient) else 0
 
+            kind_str = str(node.call_kind)
+            if kind_str == "merge":
+                law_kind = "merge_preservation"
+            elif kind_str == "recompress":
+                law_kind = "on_range_idempotence"
+            else:
+                law_kind = "leaf_preservation"
+
             records.append(
-                CallAuditRecord(
-                    doc_id=trace.doc_id,
-                    tree_id=trace.tree_id,
-                    node_id=node.node_id,
-                    height=node.height,
-                    depth=node.depth,
-                    call_kind=node.call_kind,
-                    is_root=node.is_root,
-                    child_ids=node.child_ids,
-                    text_summary=node.text_summary,
-                    summary_token_len=node.summary_token_len,
-                    prompt_tokens=node.prompt_tokens,
-                    completion_tokens=node.completion_tokens,
-                    total_tokens=node.total_tokens,
-                    bypass=node.bypass,
-                    meta_refusal_detected=node.meta_refusal_detected,
-                    prediction=node_pred,
-                    oracle_target=oracle_target,
-                    error=error_val,
-                    sufficient=sufficient,
-                    child_sufficient_flags=child_flags,
-                    eligible=eligible,
-                    first_exit_v=first_exit_v,
-                    sampled=False,
-                    inclusion_prob=None,
-                    evidence_kind=(
+                {
+                    "doc_id": str(trace.doc_id),
+                    "tree_id": str(trace.tree_id),
+                    "node_id": str(node.node_id),
+                    "height": int(node.height),
+                    "depth": int(node.depth),
+                    "call_kind": kind_str,
+                    "law_kind": law_kind,
+                    "is_root": bool(node.is_root),
+                    "child_ids": [str(c) for c in node.child_ids],
+                    "text_summary": str(node.text_summary),
+                    "summary_token_len": int(node.summary_token_len),
+                    "prompt_tokens": int(node.prompt_tokens),
+                    "completion_tokens": int(node.completion_tokens),
+                    "total_tokens": int(node.total_tokens),
+                    "bypass": node.bypass,
+                    "meta_refusal_detected": bool(node.meta_refusal_detected),
+                    "prediction": jsonable(node_pred),
+                    "oracle_target": jsonable(oracle_target),
+                    "error": None if error_val is None else float(error_val),
+                    "sufficient": sufficient,
+                    "child_sufficient_flags": list(child_flags),
+                    "eligible": eligible,
+                    "first_exit_v": first_exit_v,
+                    "sampled": False,
+                    "inclusion_prob": None,
+                    "evidence_kind": (
                         "exact_additive_merge"
                         if node.bypass == "exact_additive_merge"
                         else "realized_call_trace"
                     ),
-                ).to_dict()
+                }
             )
     return records
 
@@ -1575,6 +1605,7 @@ class _DocExecutionState:
         self.chars_dropped: int = 0
         self.failed_status: str | None = None
         self.failed_error: str | None = None
+        self.assembled_nodes: tuple[tuple[NodeCallTrace, ...], str] | None = None
 
 
 def execute_llm_trees(
@@ -1708,6 +1739,11 @@ def execute_llm_trees(
             return is_all_sections_no_mention(text, section_headers, no_mention_sentinel)
         return is_no_mention(text, no_mention_sentinel)
 
+    checkpoint_fh: Any = None
+    if checkpoint_path is not None:
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_fh = checkpoint_path.open("a", encoding="utf-8")
+
     def _finalize_doc(
         state: _DocExecutionState,
         *,
@@ -1715,8 +1751,14 @@ def execute_llm_trees(
         readout_calls: Sequence[Mapping[str, Any]],
         status: str,
         error: str | None,
+        assembled: tuple[tuple[NodeCallTrace, ...], str] | None = None,
     ) -> TreeExecutionTrace:
-        nodes_ordered, resolved_root_node_id = _assemble_ordered_nodes(state)
+        if assembled is not None:
+            nodes_ordered, resolved_root_node_id = assembled
+        elif state.assembled_nodes is not None:
+            nodes_ordered, resolved_root_node_id = state.assembled_nodes
+        else:
+            nodes_ordered, resolved_root_node_id = _assemble_ordered_nodes(state)
         leaf_count = sum(1 for n in state.plan if n.call_kind == "leaf")
         merge_count = sum(1 for n in state.plan if n.call_kind == "merge")
         recomp_count = sum(
@@ -1774,8 +1816,11 @@ def execute_llm_trees(
             config_digest=config_digest,
         )
         results[state.tree_idx] = trace
-        if checkpoint_path is not None:
-            _append_checkpoint(checkpoint_path, trace, checkpoint_lock)
+        if checkpoint_fh is not None:
+            line = json.dumps(trace.to_dict(), sort_keys=True, ensure_ascii=False) + "\n"
+            with checkpoint_lock:
+                checkpoint_fh.write(line)
+                checkpoint_fh.flush()
         return trace
 
     def _try_bypass_parent(state: _DocExecutionState, parent_idx: int) -> NodeCallTrace | None:
@@ -1837,125 +1882,65 @@ def execute_llm_trees(
         state.chars_dropped = chars_dropped
         return state
 
-    # Sequential path (max_concurrency == 1): zero threading overhead
-    if workers <= 1:
-        for idx in pending_indices:
-            state = _init_doc_state(idx)
-            if state is None:
-                continue
-            for node in state.plan:
-                if node.call_kind == "leaf":
-                    outcome = leaf_fn(idx, node, state.tree)
-                    state.node_traces[node.trace_index] = _make_node_trace(
-                        node, outcome, plan_nodes=state.plan
-                    )
-                elif node.call_kind == "recompress" and len(node.child_indices) == 1:
-                    child_t = state.node_traces[node.child_indices[0]]
-                    assert child_t is not None
-                    if recompress_fn is not None:
-                        outcome = recompress_fn(idx, node, child_t.text_summary, 0, state.tree)
-                    else:
-                        outcome = CallExecutionOutcome(text=child_t.text_summary, bypass="unary_carry")
-                    state.node_traces[node.trace_index] = _make_node_trace(
-                        node, outcome, plan_nodes=state.plan
-                    )
-                else:
-                    bypassed = _try_bypass_parent(state, node.trace_index)
-                    if bypassed is not None:
-                        state.node_traces[node.trace_index] = bypassed
-                    else:
-                        left_t = state.node_traces[node.child_indices[0]]
-                        right_t = state.node_traces[node.child_indices[1]]
-                        assert left_t is not None and right_t is not None
-                        outcome = merge_fn(
-                            idx, node, left_t.text_summary, right_t.text_summary, state.tree
-                        )
+    try:
+        # Sequential path (max_concurrency == 1): zero threading overhead
+        if workers <= 1:
+            for idx in pending_indices:
+                state = _init_doc_state(idx)
+                if state is None:
+                    continue
+                for node in state.plan:
+                    if node.call_kind == "leaf":
+                        outcome = leaf_fn(idx, node, state.tree)
                         state.node_traces[node.trace_index] = _make_node_trace(
                             node, outcome, plan_nodes=state.plan
                         )
-            root_trace = state.node_traces[state.root_index]
-            assert root_trace is not None
-            state.pre_recompression_root_summary = root_trace.text_summary
-            state.current_root_summary = root_trace.text_summary
-            root_node = state.plan[state.root_index]
-            for r_idx in range(state.recompression_rounds):
-                if recompress_fn is None:
-                    break
-                prev_id = (
-                    root_node.node_id
-                    if r_idx == 0
-                    else f"{root_node.node_id}__recompress_{r_idx}"
-                )
-                if _is_sentinel_summary(state.current_root_summary):
-                    r_outcome = CallExecutionOutcome(
-                        text=state.current_root_summary,
-                        bypass="sentinel_recompress_bypass",
-                    )
-                else:
-                    r_outcome = recompress_fn(
-                        idx, root_node, state.current_root_summary, r_idx, state.tree
-                    )
-                r_trace = _make_node_trace(
-                    root_node,
-                    r_outcome,
-                    override_node_id=f"{root_node.node_id}__recompress_{r_idx + 1}",
-                    override_call_kind="recompress",
-                    override_child_ids=(prev_id,),
-                    override_height=root_node.height + r_idx + 1,
-                    override_depth=state.recompression_rounds - 1 - r_idx,
-                    override_is_root=(r_idx == state.recompression_rounds - 1),
-                    plan_nodes=state.plan,
-                )
-                state.recompress_traces.append(r_trace)
-                state.current_root_summary = r_trace.text_summary
-            all_nodes, _ = _assemble_ordered_nodes(state)
-            pred, r_calls, status, err = readout_fn(
-                idx, state.tree, state.current_root_summary, all_nodes
-            )
-            _finalize_doc(
-                state,
-                prediction=pred,
-                readout_calls=r_calls,
-                status=status,
-                error=err,
-            )
-        return [r for r in results if r is not None]
-
-    # Single-pool deadlock-free DAG concurrent path
-    pending_queue = list(pending_indices)
-    active_docs: dict[int, _DocExecutionState] = {}
-    in_flight: dict[Future[Any], tuple[str, int, int]] = {}
-
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-
-        def submit_readout(state: _DocExecutionState) -> None:
-            all_nodes, _ = _assemble_ordered_nodes(state)
-            fut = executor.submit(
-                readout_fn,
-                state.tree_idx,
-                state.tree,
-                state.current_root_summary,
-                all_nodes,
-            )
-            in_flight[fut] = ("readout", state.tree_idx, -1)
-
-        def submit_recompress_or_readout(state: _DocExecutionState) -> None:
-            while (
-                recompress_fn is not None
-                and state.completed_recompression_rounds < state.recompression_rounds
-            ):
-                r_idx = state.completed_recompression_rounds
+                    elif node.call_kind == "recompress" and len(node.child_indices) == 1:
+                        child_t = state.node_traces[node.child_indices[0]]
+                        assert child_t is not None
+                        if recompress_fn is not None:
+                            outcome = recompress_fn(idx, node, child_t.text_summary, 0, state.tree)
+                        else:
+                            outcome = CallExecutionOutcome(text=child_t.text_summary, bypass="unary_carry")
+                        state.node_traces[node.trace_index] = _make_node_trace(
+                            node, outcome, plan_nodes=state.plan
+                        )
+                    else:
+                        bypassed = _try_bypass_parent(state, node.trace_index)
+                        if bypassed is not None:
+                            state.node_traces[node.trace_index] = bypassed
+                        else:
+                            left_t = state.node_traces[node.child_indices[0]]
+                            right_t = state.node_traces[node.child_indices[1]]
+                            assert left_t is not None and right_t is not None
+                            outcome = merge_fn(
+                                idx, node, left_t.text_summary, right_t.text_summary, state.tree
+                            )
+                            state.node_traces[node.trace_index] = _make_node_trace(
+                                node, outcome, plan_nodes=state.plan
+                            )
+                root_trace = state.node_traces[state.root_index]
+                assert root_trace is not None
+                state.pre_recompression_root_summary = root_trace.text_summary
+                state.current_root_summary = root_trace.text_summary
                 root_node = state.plan[state.root_index]
-                if _is_sentinel_summary(state.current_root_summary):
+                for r_idx in range(state.recompression_rounds):
+                    if recompress_fn is None:
+                        break
                     prev_id = (
                         root_node.node_id
                         if r_idx == 0
                         else f"{root_node.node_id}__recompress_{r_idx}"
                     )
-                    r_outcome = CallExecutionOutcome(
-                        text=state.current_root_summary,
-                        bypass="sentinel_recompress_bypass",
-                    )
+                    if _is_sentinel_summary(state.current_root_summary):
+                        r_outcome = CallExecutionOutcome(
+                            text=state.current_root_summary,
+                            bypass="sentinel_recompress_bypass",
+                        )
+                    else:
+                        r_outcome = recompress_fn(
+                            idx, root_node, state.current_root_summary, r_idx, state.tree
+                        )
                     r_trace = _make_node_trace(
                         root_node,
                         r_outcome,
@@ -1969,96 +1954,172 @@ def execute_llm_trees(
                     )
                     state.recompress_traces.append(r_trace)
                     state.current_root_summary = r_trace.text_summary
-                    state.completed_recompression_rounds += 1
-                    continue
-                fut = executor.submit(
-                    recompress_fn,
-                    state.tree_idx,
-                    root_node,
-                    state.current_root_summary,
-                    r_idx,
-                    state.tree,
+                assembled = _assemble_ordered_nodes(state)
+                pred, r_calls, status, err = readout_fn(
+                    idx, state.tree, state.current_root_summary, assembled[0]
                 )
-                in_flight[fut] = ("recompress", state.tree_idx, r_idx)
-                return
-            submit_readout(state)
+                _finalize_doc(
+                    state,
+                    prediction=pred,
+                    readout_calls=r_calls,
+                    status=status,
+                    error=err,
+                    assembled=assembled,
+                )
+            return [r for r in results if r is not None]
 
-        def on_node_completed(state: _DocExecutionState, node_idx: int) -> None:
-            cursor = node_idx
-            while True:
-                if cursor == state.root_index:
-                    root_t = state.node_traces[state.root_index]
-                    assert root_t is not None
-                    state.pre_recompression_root_summary = root_t.text_summary
-                    state.current_root_summary = root_t.text_summary
-                    submit_recompress_or_readout(state)
-                    return
-                parent_idx = state.parent_of.get(cursor)
-                if parent_idx is None:
-                    return
-                state.remaining_children[parent_idx] -= 1
-                if state.remaining_children[parent_idx] > 0:
-                    return
-                parent = state.plan[parent_idx]
-                if parent.call_kind == "recompress" and len(parent.child_indices) == 1:
-                    child_t = state.node_traces[parent.child_indices[0]]
-                    assert child_t is not None
-                    if recompress_fn is None:
-                        outcome = CallExecutionOutcome(
-                            text=child_t.text_summary, bypass="unary_carry"
+        # Single-pool deadlock-free DAG concurrent path with O(1) completion dispatch.
+        pending_queue: deque[int] = deque(pending_indices)
+        active_docs: dict[int, _DocExecutionState] = {}
+        completed_q: queue.SimpleQueue[tuple[Future[Any], tuple[str, int, int]]] = (
+            queue.SimpleQueue()
+        )
+        in_flight_count = 0
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+
+            def _submit(meta: tuple[str, int, int], fn: Callable[..., Any], *args: Any) -> None:
+                nonlocal in_flight_count
+                in_flight_count += 1
+                fut = executor.submit(fn, *args)
+                fut.add_done_callback(lambda f, m=meta: completed_q.put((f, m)))
+
+            def submit_readout(state: _DocExecutionState) -> None:
+                assembled = _assemble_ordered_nodes(state)
+                state.assembled_nodes = assembled
+                _submit(
+                    ("readout", state.tree_idx, -1),
+                    readout_fn,
+                    state.tree_idx,
+                    state.tree,
+                    state.current_root_summary,
+                    assembled[0],
+                )
+
+            def submit_recompress_or_readout(state: _DocExecutionState) -> None:
+                while (
+                    recompress_fn is not None
+                    and state.completed_recompression_rounds < state.recompression_rounds
+                ):
+                    r_idx = state.completed_recompression_rounds
+                    root_node = state.plan[state.root_index]
+                    if _is_sentinel_summary(state.current_root_summary):
+                        prev_id = (
+                            root_node.node_id
+                            if r_idx == 0
+                            else f"{root_node.node_id}__recompress_{r_idx}"
                         )
-                        state.node_traces[parent_idx] = _make_node_trace(
-                            parent, outcome, plan_nodes=state.plan
+                        r_outcome = CallExecutionOutcome(
+                            text=state.current_root_summary,
+                            bypass="sentinel_recompress_bypass",
                         )
-                        cursor = parent_idx
+                        r_trace = _make_node_trace(
+                            root_node,
+                            r_outcome,
+                            override_node_id=f"{root_node.node_id}__recompress_{r_idx + 1}",
+                            override_call_kind="recompress",
+                            override_child_ids=(prev_id,),
+                            override_height=root_node.height + r_idx + 1,
+                            override_depth=state.recompression_rounds - 1 - r_idx,
+                            override_is_root=(r_idx == state.recompression_rounds - 1),
+                            plan_nodes=state.plan,
+                        )
+                        state.recompress_traces.append(r_trace)
+                        state.current_root_summary = r_trace.text_summary
+                        state.completed_recompression_rounds += 1
                         continue
-                    fut = executor.submit(
+                    _submit(
+                        ("recompress", state.tree_idx, r_idx),
                         recompress_fn,
                         state.tree_idx,
-                        parent,
-                        child_t.text_summary,
-                        0,
+                        root_node,
+                        state.current_root_summary,
+                        r_idx,
                         state.tree,
                     )
-                    in_flight[fut] = ("node", state.tree_idx, parent_idx)
+                    return
+                submit_readout(state)
+
+            def on_node_completed(state: _DocExecutionState, node_idx: int) -> None:
+                cursor = node_idx
+                while True:
+                    if cursor == state.root_index:
+                        root_t = state.node_traces[state.root_index]
+                        assert root_t is not None
+                        state.pre_recompression_root_summary = root_t.text_summary
+                        state.current_root_summary = root_t.text_summary
+                        submit_recompress_or_readout(state)
+                        return
+                    parent_idx = state.parent_of.get(cursor)
+                    if parent_idx is None:
+                        return
+                    state.remaining_children[parent_idx] -= 1
+                    if state.remaining_children[parent_idx] > 0:
+                        return
+                    parent = state.plan[parent_idx]
+                    if parent.call_kind == "recompress" and len(parent.child_indices) == 1:
+                        child_t = state.node_traces[parent.child_indices[0]]
+                        assert child_t is not None
+                        if recompress_fn is None:
+                            outcome = CallExecutionOutcome(
+                                text=child_t.text_summary, bypass="unary_carry"
+                            )
+                            state.node_traces[parent_idx] = _make_node_trace(
+                                parent, outcome, plan_nodes=state.plan
+                            )
+                            cursor = parent_idx
+                            continue
+                        _submit(
+                            ("node", state.tree_idx, parent_idx),
+                            recompress_fn,
+                            state.tree_idx,
+                            parent,
+                            child_t.text_summary,
+                            0,
+                            state.tree,
+                        )
+                        return
+
+                    bypassed = _try_bypass_parent(state, parent_idx)
+                    if bypassed is not None:
+                        state.node_traces[parent_idx] = bypassed
+                        cursor = parent_idx
+                        continue
+                    left_t = state.node_traces[parent.child_indices[0]]
+                    right_t = state.node_traces[parent.child_indices[1]]
+                    assert left_t is not None and right_t is not None
+                    _submit(
+                        ("node", state.tree_idx, parent_idx),
+                        merge_fn,
+                        state.tree_idx,
+                        parent,
+                        left_t.text_summary,
+                        right_t.text_summary,
+                        state.tree,
+                    )
                     return
 
-                bypassed = _try_bypass_parent(state, parent_idx)
-                if bypassed is not None:
-                    state.node_traces[parent_idx] = bypassed
-                    cursor = parent_idx
-                    continue
-                left_t = state.node_traces[parent.child_indices[0]]
-                right_t = state.node_traces[parent.child_indices[1]]
-                assert left_t is not None and right_t is not None
-                fut = executor.submit(
-                    merge_fn,
-                    state.tree_idx,
-                    parent,
-                    left_t.text_summary,
-                    right_t.text_summary,
-                    state.tree,
-                )
-                in_flight[fut] = ("node", state.tree_idx, parent_idx)
-                return
+            def admit_docs() -> None:
+                while pending_queue and len(active_docs) < doc_window:
+                    idx = pending_queue.popleft()
+                    state = _init_doc_state(idx)
+                    if state is None:
+                        continue
+                    active_docs[idx] = state
+                    for node in state.plan:
+                        if node.call_kind == "leaf":
+                            _submit(
+                                ("node", idx, node.trace_index),
+                                leaf_fn,
+                                idx,
+                                node,
+                                state.tree,
+                            )
 
-        def admit_docs() -> None:
-            while pending_queue and len(active_docs) < doc_window:
-                idx = pending_queue.pop(0)
-                state = _init_doc_state(idx)
-                if state is None:
-                    continue
-                active_docs[idx] = state
-                for node in state.plan:
-                    if node.call_kind == "leaf":
-                        fut = executor.submit(leaf_fn, idx, node, state.tree)
-                        in_flight[fut] = ("node", idx, node.trace_index)
-
-        admit_docs()
-        while in_flight:
-            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-            for fut in done:
-                task_kind, doc_idx, payload_idx = in_flight.pop(fut)
+            admit_docs()
+            while in_flight_count > 0:
+                fut, (task_kind, doc_idx, payload_idx) = completed_q.get()
+                in_flight_count -= 1
                 state = active_docs[doc_idx]
                 if task_kind == "node":
                     outcome = fut.result()
@@ -2101,6 +2162,9 @@ def execute_llm_trees(
                     )
                     active_docs.pop(doc_idx, None)
                     admit_docs()
+    finally:
+        if checkpoint_fh is not None:
+            checkpoint_fh.close()
 
     return [r for r in results if r is not None]
 

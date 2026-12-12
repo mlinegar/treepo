@@ -26,6 +26,14 @@ def test_json_object_helpers_are_strict_and_detached() -> None:
         parse_json_object('```json\n{"mass": 4}\n```')
     with pytest.raises(ValueError, match="finite JSON"):
         validate_json_object({"mass": math.nan})
+    with pytest.raises(ValueError, match="finite JSON"):
+        validate_json_object({"mass": math.inf})
+    with pytest.raises(ValueError, match="finite JSON"):
+        validate_json_object({"mass": -math.inf})
+    with pytest.raises(ValueError, match="finite JSON"):
+        validate_json_object({"bad": {1, 2}})
+    assert validate_json_object({1: "a", "nested": (2, 3)}) == {"1": "a", "nested": [2, 3]}
+    assert validate_json_object({}) == {}
 
 
 def test_token_usage_normalizes_details_and_preserves_extensions() -> None:

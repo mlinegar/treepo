@@ -73,15 +73,26 @@ def tree_visualization_payload(
 
     by_id = {str(node.node_id): node for node in record.nodes}
     children: dict[str, list[str]] = {node_id: [] for node_id in by_id}
+    seen_children: dict[str, set[str]] = {node_id: set() for node_id in by_id}
     for node in record.nodes:
+        nid = str(node.node_id)
+        child_list = children[nid]
+        child_seen = seen_children[nid]
         for child_id in (node.left_child_id, node.right_child_id):
-            if child_id is not None and str(child_id) in by_id:
-                children[str(node.node_id)].append(str(child_id))
+            if child_id is not None:
+                cid = str(child_id)
+                if cid in by_id and cid not in child_seen:
+                    child_seen.add(cid)
+                    child_list.append(cid)
     for node in record.nodes:
-        if node.parent_id is not None and str(node.parent_id) in by_id:
-            parent_children = children[str(node.parent_id)]
-            if str(node.node_id) not in parent_children:
-                parent_children.append(str(node.node_id))
+        if node.parent_id is not None:
+            pid = str(node.parent_id)
+            if pid in by_id:
+                nid = str(node.node_id)
+                child_seen = seen_children[pid]
+                if nid not in child_seen:
+                    child_seen.add(nid)
+                    children[pid].append(nid)
     for node_id in children:
         children[node_id].sort(
             key=lambda cid: (
@@ -217,7 +228,8 @@ def write_tree_visualization_html(
     out.parent.mkdir(parents=True, exist_ok=True)
     # Escape "</" so node text containing "</script>" can't terminate the
     # embedded JSON script element; the payload stays valid JSON.
-    encoded = json.dumps(jsonable(payload), sort_keys=True).replace("</", "<\\/")
+    # Every component of ``payload`` is already jsonable.
+    encoded = json.dumps(payload, sort_keys=True).replace("</", "<\\/")
     document = _HTML_TEMPLATE.replace("__TITLE__", html.escape(str(title))).replace(
         "__PAYLOAD__", encoded
     )
@@ -367,15 +379,24 @@ def _sampling_row_tree(row: Any) -> str:
 
 
 def _law_row_tree(row: Any) -> str:
-    payload = row.to_dict() if hasattr(row, "to_dict") else row
-    if not isinstance(payload, Mapping):
+    if isinstance(row, Mapping):
+        metadata = row.get("metadata")
+        row_id = row.get("row_id")
+    elif hasattr(row, "metadata") and hasattr(row, "row_id"):
+        metadata = getattr(row, "metadata")
+        row_id = getattr(row, "row_id")
+    elif hasattr(row, "to_dict"):
+        payload = row.to_dict()
+        if not isinstance(payload, Mapping):
+            return ""
+        metadata = payload.get("metadata")
+        row_id = payload.get("row_id")
+    else:
         return ""
-    metadata = payload.get("metadata")
     metadata = metadata if isinstance(metadata, Mapping) else {}
     declared = str(metadata.get("tree_id") or metadata.get("doc_id") or "")
     if declared:
         return declared
-    row_id = payload.get("row_id")
     if isinstance(row_id, str) and ":state:" in row_id:
         return row_id.rpartition(":state:")[0]
     return ""

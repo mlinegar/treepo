@@ -176,6 +176,40 @@ class LocalLawAuditRow:
         object.__setattr__(self, "influence_weight", influence)
         object.__setattr__(self, "metadata", dict(self.metadata or {}))
 
+    @classmethod
+    def _with_audit_design(
+        cls,
+        row: "LocalLawAuditRow",
+        *,
+        observed: bool,
+        propensity: float,
+        effective_propensity: float,
+        policy: str,
+        seed: int,
+        sample_size: int,
+    ) -> "LocalLawAuditRow":
+        """Fast-path constructor for applying a validated audit design to an existing row."""
+        _sa = object.__setattr__
+        obj = object.__new__(cls)
+        obs = bool(observed)
+        row_meta = row.metadata
+        meta = dict(row_meta) if row_meta else {}
+        meta["audit_policy"] = policy
+        meta["audit_seed"] = seed
+        meta["audit_sample_size"] = sample_size
+        _sa(obj, "row_id", row.row_id)
+        _sa(obj, "law_kind", row.law_kind)
+        _sa(obj, "proxy_loss", row.proxy_loss)
+        _sa(obj, "oracle_loss", row.oracle_loss if obs else None)
+        _sa(obj, "observed", obs)
+        _sa(obj, "propensity", propensity)
+        _sa(obj, "effective_propensity", effective_propensity)
+        _sa(obj, "node_weight", row.node_weight)
+        _sa(obj, "depth", row.depth)
+        _sa(obj, "influence_weight", row.node_weight / effective_propensity)
+        _sa(obj, "metadata", meta)
+        return obj
+
     def corrected_loss(self, *, min_propensity: float = MIN_PROPENSITY) -> float:
         return corrected_local_law_loss(
             proxy_loss=float(self.proxy_loss),
@@ -238,7 +272,7 @@ def local_law_objective_summary(
     objective_mode: str = LOCAL_LAW_OBJECTIVE_CORRECTED,
     min_propensity: float = MIN_PROPENSITY,
 ) -> LocalLawObjectiveSummary:
-    row_list = [_coerce_row(row) for row in rows]
+    row_list = [row if isinstance(row, LocalLawAuditRow) else _coerce_row(row) for row in rows]
     mode = normalize_local_law_objective_mode(objective_mode)
     if not row_list:
         return LocalLawObjectiveSummary(
@@ -249,21 +283,35 @@ def local_law_objective_summary(
             weight_sum=0.0,
             effective_observed_weight_sum=0.0,
         )
+    gamma = finite_float(gamma_depth, name="gamma_depth")
+    if gamma < 0.0 or gamma > 1.0:
+        raise ValueError(f"gamma_depth must be in [0, 1], got {gamma_depth!r}")
     min_pi = max(finite_float(min_propensity, name="min_propensity"), MIN_PROPENSITY)
+    depth_pow: dict[int, float] = {}
 
     if mode == LOCAL_LAW_OBJECTIVE_SAMPLED_IPW:
         weighted_total = 0.0
         eff_obs_weight = 0.0
+        weight_sum = 0.0
         observed_count = 0
         for row in row_list:
-            if not bool(row.observed):
+            lam = row.node_weight
+            weight_sum += lam
+            if not row.observed:
                 continue
-            if row.oracle_loss is None:
+            oracle = row.oracle_loss
+            if oracle is None:
                 raise ValueError("sampled_ipw observed rows require oracle_loss")
-            pi = max(min_pi, float(row.effective_propensity))
-            w = float(row.node_weight) * _depth_weight(row.depth, gamma_depth=gamma_depth)
-            ipw_w = w / pi
-            weighted_total += ipw_w * float(row.oracle_loss)
+            pi_eff = row.effective_propensity
+            if pi_eff is None or pi_eff < min_pi:
+                pi_eff = min_pi
+            d = row.depth
+            disc = depth_pow.get(d)
+            if disc is None:
+                disc = float(gamma ** d)
+                depth_pow[d] = disc
+            ipw_w = (lam * disc) / pi_eff
+            weighted_total += ipw_w * oracle
             eff_obs_weight += ipw_w
             observed_count += 1
         objective = weighted_total / eff_obs_weight if eff_obs_weight > 0.0 else 0.0
@@ -272,7 +320,7 @@ def local_law_objective_summary(
             objective_mode=mode,
             row_count=len(row_list),
             observed_count=observed_count,
-            weight_sum=float(sum(float(r.node_weight) for r in row_list)),
+            weight_sum=float(weight_sum),
             effective_observed_weight_sum=float(eff_obs_weight),
         )
 
@@ -281,12 +329,27 @@ def local_law_objective_summary(
     eff_obs_weight = 0.0
     observed_count = 0
     for row in row_list:
-        w = float(row.node_weight) * _depth_weight(row.depth, gamma_depth=gamma_depth)
-        weighted_total += w * row.corrected_loss(min_propensity=min_pi)
-        weight_sum += w
-        if bool(row.observed):
+        d = row.depth
+        disc = depth_pow.get(d)
+        if disc is None:
+            disc = float(gamma ** d)
+            depth_pow[d] = disc
+        w = row.node_weight * disc
+        if row.observed:
+            oracle = row.oracle_loss
+            if oracle is None:
+                raise ValueError("observed corrected local-law rows require oracle_loss")
+            pi_corr = row.propensity if row.propensity > min_pi else min_pi
+            loss_val = row.proxy_loss + (oracle - row.proxy_loss) / pi_corr
             observed_count += 1
-            eff_obs_weight += w / max(min_pi, float(row.effective_propensity))
+            pi_eff = row.effective_propensity
+            if pi_eff is None or pi_eff < min_pi:
+                pi_eff = min_pi
+            eff_obs_weight += w / pi_eff
+        else:
+            loss_val = row.proxy_loss
+        weighted_total += w * loss_val
+        weight_sum += w
     objective = weighted_total / weight_sum if weight_sum > 0.0 else 0.0
     return LocalLawObjectiveSummary(
         objective=float(objective),
@@ -320,6 +383,64 @@ def _local_law_objective_summary_by_law_kind(
     }
 
 
+def _make_kind_accum() -> list[float | int]:
+    # [0:row_count, 1:obs_count, 2:weighted_total, 3:eff_obs_weight,
+    #  4:structural_sum, 5:effective_sum, 6:design_effect, 7:worst,
+    #  8:obs_influence_total, 9:ratio_sum, 10:ratio_sq_sum,
+    #  11:obs_ratio_sum, 12:obs_ratio_sq_sum]
+    return [0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+
+def _finalize_kind_accum(
+    acc: list[float | int], *, mode: str, min_pi: float
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    row_count = int(acc[0])
+    obs_count = int(acc[1])
+    weighted_total = float(acc[2])
+    eff_obs_weight = float(acc[3])
+    structural_sum = float(acc[4])
+    effective_sum = float(acc[5])
+    design_effect = float(acc[6])
+    worst = float(acc[7])
+    obs_inf_total = float(acc[8])
+    ratio_sum = float(acc[9])
+    ratio_sq_sum = float(acc[10])
+    obs_ratio_sum = float(acc[11])
+    obs_ratio_sq_sum = float(acc[12])
+
+    if mode == LOCAL_LAW_OBJECTIVE_SAMPLED_IPW:
+        objective = weighted_total / eff_obs_weight if eff_obs_weight > 0.0 else 0.0
+        w_sum_out = structural_sum
+    else:
+        objective = weighted_total / effective_sum if effective_sum > 0.0 else 0.0
+        w_sum_out = effective_sum
+
+    obj_dict = {
+        "objective": float(objective),
+        "objective_mode": mode,
+        "row_count": row_count,
+        "observed_count": obs_count,
+        "weight_sum": float(w_sum_out),
+        "effective_observed_weight_sum": float(eff_obs_weight),
+    }
+    ov_dict = {
+        "D_lambda": design_effect,
+        "W_lambda": worst,
+        "effective_sample_size": float((ratio_sum * ratio_sum / ratio_sq_sum) if ratio_sq_sum > 0.0 else 0.0),
+        "observed_effective_sample_size": float(
+            (obs_ratio_sum * obs_ratio_sum / obs_ratio_sq_sum) if obs_ratio_sq_sum > 0.0 else 0.0
+        ),
+        "max_weight": worst,
+        "n_rows": row_count,
+        "n_observed": obs_count,
+        "n_total": row_count,
+        "influence_total": structural_sum,
+        "observed_influence_total": obs_inf_total,
+        "min_propensity": float(min_pi),
+    }
+    return obj_dict, ov_dict
+
+
 def audit_local_laws(
     rows: Sequence[LocalLawAuditRow | Mapping[str, Any]] | Iterable[LocalLawAuditRow | Mapping[str, Any]],
     *,
@@ -327,43 +448,160 @@ def audit_local_laws(
     gamma_depth: float = 1.0,
     output_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    row_list: list[LocalLawAuditRow] = []
-    for item in rows:
-        if isinstance(item, LocalLawAuditRow):
-            row_list.append(item)
-        elif isinstance(item, Mapping):
-            row_list.append(LocalLawAuditRow(**dict(item)))
-        else:
-            raise TypeError(f"audit rows must be LocalLawAuditRow or mappings; got {type(item).__name__}")
-    if not row_list:
-        raise ValueError("audit_local_laws requires at least one row")
+    mode = normalize_local_law_objective_mode(objective_mode)
     gamma = finite_float(gamma_depth, name="gamma_depth")
     if gamma < 0.0 or gamma > 1.0:
         raise ValueError(f"gamma_depth must be in [0, 1], got {gamma_depth!r}")
-    summary = local_law_objective_summary(row_list, objective_mode=objective_mode, gamma_depth=gamma_depth)
-    overlap = compute_influence_weighted_overlap(row_list)
-    by_kind_summaries = _local_law_objective_summary_by_law_kind(
-        row_list,
-        objective_mode=objective_mode,
-        gamma_depth=gamma_depth,
-    )
-    by_kind_overlaps = _compute_influence_weighted_overlap_by_law_kind(row_list)
+
+    min_pi = MIN_PROPENSITY
+    is_sampled_ipw = mode == LOCAL_LAW_OBJECTIVE_SAMPLED_IPW
+    depth_pow: dict[int, float] = {}
+    depth_buckets: dict[int, list[float | int]] = {}
+    kind_accums: dict[LawKind, list[float | int]] = {}
+    g_acc = _make_kind_accum()
+
+    for item in rows:
+        if isinstance(item, LocalLawAuditRow):
+            row = item
+        elif isinstance(item, Mapping):
+            row = LocalLawAuditRow(**dict(item))
+        else:
+            raise TypeError(
+                f"audit rows must be LocalLawAuditRow or mappings; got {type(item).__name__}"
+            )
+
+        lam = row.node_weight
+        depth = row.depth
+        disc = depth_pow.get(depth)
+        if disc is None:
+            disc = float(gamma ** depth)
+            depth_pow[depth] = disc
+        w_eff = lam * disc
+
+        pi_eff = row.effective_propensity
+        if pi_eff is None or pi_eff < min_pi:
+            pi_eff = min_pi
+        ratio = lam / pi_eff
+        ratio_sq = ratio * ratio
+        de_term = lam * ratio
+
+        obs = row.observed
+        if is_sampled_ipw:
+            if obs:
+                oracle = row.oracle_loss
+                if oracle is None:
+                    raise ValueError("sampled_ipw observed rows require oracle_loss")
+                ipw_w = w_eff / pi_eff
+                w_loss = ipw_w * oracle
+                obs_w = ipw_w
+            else:
+                w_loss = 0.0
+                obs_w = 0.0
+        else:
+            if obs:
+                oracle = row.oracle_loss
+                if oracle is None:
+                    raise ValueError("observed corrected local-law rows require oracle_loss")
+                pi_corr = row.propensity if row.propensity > min_pi else min_pi
+                w_loss = w_eff * (row.proxy_loss + (oracle - row.proxy_loss) / pi_corr)
+                obs_w = w_eff / pi_eff
+            else:
+                w_loss = w_eff * row.proxy_loss
+                obs_w = 0.0
+
+        # Update global accumulator
+        g_acc[0] += 1  # type: ignore[operator]
+        g_acc[2] += w_loss  # type: ignore[operator]
+        g_acc[4] += lam  # type: ignore[operator]
+        g_acc[5] += w_eff  # type: ignore[operator]
+        g_acc[6] += de_term  # type: ignore[operator]
+        if ratio > g_acc[7]:
+            g_acc[7] = ratio
+        g_acc[9] += ratio  # type: ignore[operator]
+        g_acc[10] += ratio_sq  # type: ignore[operator]
+        if obs:
+            g_acc[1] += 1  # type: ignore[operator]
+            g_acc[3] += obs_w  # type: ignore[operator]
+            g_acc[8] += lam  # type: ignore[operator]
+            g_acc[11] += ratio  # type: ignore[operator]
+            g_acc[12] += ratio_sq  # type: ignore[operator]
+
+        # Update per-law-kind accumulator
+        k_acc = kind_accums.get(row.law_kind)  # type: ignore[arg-type]
+        if k_acc is None:
+            k_acc = _make_kind_accum()
+            kind_accums[row.law_kind] = k_acc  # type: ignore[index]
+        k_acc[0] += 1  # type: ignore[operator]
+        k_acc[2] += w_loss  # type: ignore[operator]
+        k_acc[4] += lam  # type: ignore[operator]
+        k_acc[5] += w_eff  # type: ignore[operator]
+        k_acc[6] += de_term  # type: ignore[operator]
+        if ratio > k_acc[7]:
+            k_acc[7] = ratio
+        k_acc[9] += ratio  # type: ignore[operator]
+        k_acc[10] += ratio_sq  # type: ignore[operator]
+        if obs:
+            k_acc[1] += 1  # type: ignore[operator]
+            k_acc[3] += obs_w  # type: ignore[operator]
+            k_acc[8] += lam  # type: ignore[operator]
+            k_acc[11] += ratio  # type: ignore[operator]
+            k_acc[12] += ratio_sq  # type: ignore[operator]
+
+        # Update depth bucket
+        d_bkt = depth_buckets.get(depth)
+        if d_bkt is None:
+            depth_buckets[depth] = [1, lam, w_eff]
+        else:
+            d_bkt[0] += 1  # type: ignore[operator]
+            d_bkt[1] += lam  # type: ignore[operator]
+            d_bkt[2] += w_eff  # type: ignore[operator]
+
+    n_rows = int(g_acc[0])
+    if n_rows == 0:
+        raise ValueError("audit_local_laws requires at least one row")
+
+    global_obj, global_ov = _finalize_kind_accum(g_acc, mode=mode, min_pi=min_pi)
+    by_law_kind_out: dict[str, dict[str, Any]] = {}
+    weighting_by_kind: dict[str, dict[str, Any]] = {}
+    for kind_enum, k_acc in sorted(kind_accums.items(), key=lambda kv: kv[0].value):
+        k_name = kind_enum.value
+        k_obj, k_ov = _finalize_kind_accum(k_acc, mode=mode, min_pi=min_pi)
+        by_law_kind_out[k_name] = {
+            "local_law_objective": k_obj,
+            "influence_weighted_overlap": k_ov,
+        }
+        weighting_by_kind[k_name] = {
+            "row_count": int(k_acc[0]),
+            "structural_weight_sum": float(k_acc[4]),
+            "effective_weight_sum": float(k_acc[5]),
+        }
+
+    weighting_by_depth = {
+        str(d): {
+            "row_count": int(bkt[0]),
+            "structural_weight_sum": float(bkt[1]),
+            "effective_weight_sum": float(bkt[2]),
+        }
+        for d, bkt in sorted(depth_buckets.items(), key=lambda kv: str(kv[0]))
+    }
+
     payload = {
         "status": "success",
-        "local_law_objective": summary.to_dict(),
-        "influence_weighted_overlap": overlap.to_dict(),
-        "local_law_weighting": _local_law_weighting_summary(
-            row_list,
-            gamma_depth=gamma,
-        ),
-        "by_law_kind": {
-            kind: {
-                "local_law_objective": by_kind_summaries[kind].to_dict(),
-                "influence_weighted_overlap": by_kind_overlaps[kind].to_dict(),
-            }
-            for kind in sorted(by_kind_summaries)
+        "local_law_objective": global_obj,
+        "influence_weighted_overlap": global_ov,
+        "local_law_weighting": {
+            "gamma_depth": float(gamma),
+            "effective_weight_formula": "node_weight * gamma_depth ** depth",
+            "structural_weight_field": "node_weight",
+            "depth_field": "depth",
+            "propensity_role": "sampling_probability_not_weight",
+            "structural_weight_sum": float(g_acc[4]),
+            "effective_weight_sum": float(g_acc[5]),
+            "by_depth": weighting_by_depth,
+            "by_law_kind": weighting_by_kind,
         },
-        "n_rows": len(row_list),
+        "by_law_kind": by_law_kind_out,
+        "n_rows": n_rows,
     }
     if output_dir is not None:
         out = Path(output_dir)
@@ -541,40 +779,52 @@ def compute_influence_weighted_overlap(
     *,
     min_propensity: float = MIN_PROPENSITY,
 ) -> InfluenceWeightedAuditOverlap:
-    row_list = [_coerce_row(row) for row in rows]
     min_pi = max(finite_float(min_propensity, name="min_propensity"), MIN_PROPENSITY)
-    ratios: list[float] = []
-    observed_ratios: list[float] = []
+    n_rows = 0
     design_effect = 0.0
     worst = 0.0
     influence_total = 0.0
     observed_influence_total = 0.0
     observed_count = 0
-    for row in row_list:
-        lam = float(row.node_weight)
-        pi = max(min_pi, float(row.effective_propensity))
+    ratio_sum = 0.0
+    ratio_sq_sum = 0.0
+    obs_ratio_sum = 0.0
+    obs_ratio_sq_sum = 0.0
+    for raw_row in rows:
+        row = raw_row if isinstance(raw_row, LocalLawAuditRow) else _coerce_row(raw_row)
+        n_rows += 1
+        lam = row.node_weight
+        pi_eff = row.effective_propensity
+        if pi_eff is None or pi_eff < min_pi:
+            pi_eff = min_pi
         if lam < 0.0:
             raise ValueError("node_weight (influence weight) must be non-negative")
-        if pi <= 0.0 or pi > 1.0:
+        if pi_eff <= 0.0 or pi_eff > 1.0:
             raise ValueError("effective propensities must be in (0, 1]")
-        ratio = lam / pi
-        ratios.append(ratio)
-        design_effect += (lam * lam) / pi
-        worst = max(worst, ratio)
+        ratio = lam / pi_eff
+        ratio_sq = ratio * ratio
+        ratio_sum += ratio
+        ratio_sq_sum += ratio_sq
+        design_effect += lam * ratio
+        if ratio > worst:
+            worst = ratio
         influence_total += lam
-        if bool(row.observed):
-            observed_ratios.append(ratio)
+        if row.observed:
+            obs_ratio_sum += ratio
+            obs_ratio_sq_sum += ratio_sq
             observed_influence_total += lam
             observed_count += 1
     return InfluenceWeightedAuditOverlap(
         D_lambda=float(design_effect),
         W_lambda=float(worst),
-        effective_sample_size=_kish_ess(ratios),
-        observed_effective_sample_size=_kish_ess(observed_ratios),
+        effective_sample_size=float((ratio_sum * ratio_sum / ratio_sq_sum) if ratio_sq_sum > 0.0 else 0.0),
+        observed_effective_sample_size=float(
+            (obs_ratio_sum * obs_ratio_sum / obs_ratio_sq_sum) if obs_ratio_sq_sum > 0.0 else 0.0
+        ),
         max_weight=float(worst),
-        n_rows=len(row_list),
+        n_rows=n_rows,
         n_observed=int(observed_count),
-        n_total=len(row_list),
+        n_total=n_rows,
         influence_total=float(influence_total),
         observed_influence_total=float(observed_influence_total),
         min_propensity=float(min_pi),

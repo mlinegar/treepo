@@ -2074,3 +2074,93 @@ assert not any(loaded.values()), f"Heavy imports leaked: {{loaded}}"
         timeout=30,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_section_sentinel_and_dag_concurrency_parity(tmp_path: Path) -> None:
+    from treepo.llm.json_records import TokenUsage
+    from treepo.methods._llm_tree import (
+        CallExecutionOutcome,
+        build_call_audit_records,
+        execute_llm_trees,
+        is_all_sections_no_mention,
+    )
+
+    sentinel = "[NO_RELEVANT_MENTION]"
+    headers = ("Economic", "Social", "Foreign")
+
+    # Markdown headers followed immediately by next header (no blank line)
+    assert is_all_sections_no_mention(
+        "## Economic\n[NO_RELEVANT_MENTION]\n## Social\n[NO_RELEVANT_MENTION]",
+        headers,
+        sentinel,
+    )
+    assert is_all_sections_no_mention(
+        "## Economic\nSocial: [NO_RELEVANT_MENTION]",
+        headers,
+        sentinel,
+    )
+    # Duplicate header where second occurrence has real content must return False
+    assert not is_all_sections_no_mention(
+        "Economic: [NO_RELEVANT_MENTION]\nEconomic: Cut corporate taxes.",
+        headers,
+        sentinel,
+    )
+    # Inline prose without header should return False
+    assert not is_all_sections_no_mention(
+        "The Economic: policy here is [NO_RELEVANT_MENTION]",
+        headers,
+        sentinel,
+    )
+
+    # Bit-for-bit parity between max_concurrency=1 and max_concurrency=16 with recompression + checkpoint
+    trees = [
+        build_balanced_tree_record(f"doc_{i}", [f"leaf {i}:{j}" for j in range(9)], root_label=float(i))
+        for i in range(12)
+    ]
+
+    def leaf_fn(i: int, node: Any, _tree: Any) -> CallExecutionOutcome:
+        return CallExecutionOutcome(
+            text=f"L({i},{node.node_id})",
+            usage=TokenUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+        )
+
+    def merge_fn(i: int, node: Any, left: str, right: str, _tree: Any) -> CallExecutionOutcome:
+        return CallExecutionOutcome(
+            text=f"M({left}+{right})",
+            usage=TokenUsage(input_tokens=20, output_tokens=8, total_tokens=28),
+        )
+
+    def recomp_fn(i: int, _node: Any, text: str, r_idx: int, _tree: Any) -> CallExecutionOutcome:
+        return CallExecutionOutcome(
+            text=f"R{r_idx}({text})",
+            usage=TokenUsage(input_tokens=12, output_tokens=6, total_tokens=18),
+        )
+
+    def readout_fn(i: int, _tree: Any, summary: str, _nodes: Any):
+        return float(len(summary)), [{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}], "ok", None
+
+    seq = execute_llm_trees(
+        trees,
+        leaf_fn=leaf_fn,
+        merge_fn=merge_fn,
+        recompress_fn=recomp_fn,
+        readout_fn=readout_fn,
+        max_concurrency=1,
+        recompression_rounds=2,
+        trace_checkpoint_path=tmp_path / "seq.jsonl",
+    )
+    par = execute_llm_trees(
+        trees,
+        leaf_fn=leaf_fn,
+        merge_fn=merge_fn,
+        recompress_fn=recomp_fn,
+        readout_fn=readout_fn,
+        max_concurrency=16,
+        max_in_flight_docs=8,
+        recompression_rounds=2,
+        trace_checkpoint_path=tmp_path / "par.jsonl",
+    )
+    assert [t.to_dict() for t in seq] == [t.to_dict() for t in par]
+    assert build_call_audit_records(seq, trees, sufficiency_eps=5.0) == build_call_audit_records(
+        par, trees, sufficiency_eps=5.0
+    )

@@ -370,3 +370,286 @@ def test_def09_def10_def11_def13_def14_adversarial_qc_regressions() -> None:
                 CallNode("r", sufficient=True, children=("l0", "l0"), is_root=True),
             ]
         )
+
+
+def test_math_stats_high_precision_across_tails_and_df() -> None:
+    # Exact symmetry across dyadic tails (where 1.0 - tail is exact in float64)
+    for tail in (1e-100, 1e-50, 1e-20, 1e-12, 1e-6, 1e-3, 0.02425, 0.25, 0.499999):
+        z_lo = norm_ppf(tail)
+        assert z_lo < 0.0 and math.isfinite(z_lo)
+    for k in (2, 4, 8, 16, 32, 48):
+        tail = 2.0 ** (-k)
+        assert norm_ppf(tail) == pytest.approx(-norm_ppf(1.0 - tail), rel=1e-14, abs=1e-14)
+
+    # Roundtrip consistency for Student-t across df in [1, 1e6]
+    for df in (1.0, 1.5, 2.0, 3.0, 10.0, 99.0, 500.0, 1e4, 1e5, 1e6):
+        for q in (1e-12, 1e-6, 0.025, 0.49999, 0.5, 0.50001, 0.975, 1.0 - 1e-6):
+            t_val = t_ppf(q, df)
+            assert math.isfinite(t_val)
+            if q == 0.5:
+                assert t_val == 0.0
+            else:
+                cdf_val = t_cdf(t_val, df)
+                assert cdf_val == pytest.approx(q, rel=1e-10, abs=1e-12)
+
+    # Large-n small-x Clopper--Pearson precision (no lgamma cancellation):
+    # x=1, n=1_000_001 -> Beta(2, 1_000_000) quantile at 0.95
+    p_hi = clopper_pearson_upper(1, 1_000_001, alpha=0.05)
+    assert p_hi == pytest.approx(4.74385089440848e-06, rel=1e-11)
+
+
+def test_fwl_algebraic_pairwise_matches_naive_double_sum() -> None:
+    from treepo.dsl import _factorize_strata_for_ols, _pairwise_inv_pi_apply
+
+    rng = np.random.default_rng(2026)
+    pop_n, n, g_cnt, k = 240, 80, 6, 3
+    fe = rng.integers(0, g_cnt, size=pop_n)
+    e_s = rng.normal(size=(n, k))
+    r_s = rng.normal(size=n)
+    v_pack = np.column_stack([e_s, r_s])
+
+    def naive_apply(
+        v_mat: np.ndarray,
+        idx_arr: np.ndarray,
+        g_s_arr: np.ndarray,
+        pi_s_arr: np.ndarray,
+        uniform_pi: bool,
+        strata_arr: np.ndarray | None,
+    ) -> np.ndarray:
+        out = np.zeros_like(v_mat)
+        if strata_arr is not None:
+            st_pop = {h: int(np.sum(strata_arr == h)) for h in set(strata_arr.tolist())}
+            st_samp = {h: int(np.sum(strata_arr[idx_arr] == h)) for h in st_pop}
+        for a in range(idx_arr.size):
+            for b in range(idx_arr.size):
+                if a == b or g_s_arr[a] != g_s_arr[b]:
+                    continue
+                if strata_arr is not None:
+                    sa, sb = strata_arr[idx_arr[a]], strata_arr[idx_arr[b]]
+                    if sa == sb and st_samp[sa] >= 2 and st_pop[sa] >= 2:
+                        pi_ab = (st_samp[sa] * (st_samp[sa] - 1.0)) / (
+                            st_pop[sa] * (st_pop[sa] - 1.0)
+                        )
+                    else:
+                        pi_ab = pi_s_arr[a] * pi_s_arr[b]
+                elif uniform_pi:
+                    pi_ab = (idx_arr.size * (idx_arr.size - 1.0)) / (pop_n * (pop_n - 1.0))
+                else:
+                    pi_ab = pi_s_arr[a] * pi_s_arr[b]
+                out[a] += (1.0 / max(pi_ab, 1e-15)) * v_mat[b]
+        return out
+
+    idx = np.sort(rng.choice(pop_n, size=n, replace=False))
+
+    # 1. Uniform SRSWOR
+    pi_u = np.full(pop_n, n / float(pop_n))
+    u_fast = _pairwise_inv_pi_apply(
+        v_pack, fe[idx], g_cnt, 1.0 / pi_u[idx],
+        pop_n=pop_n, n=n, uniform_pi=True,
+        st_s=None, st_pop_counts=None, st_samp_counts=None,
+    )
+    u_ref = naive_apply(v_pack, idx, fe[idx], pi_u[idx], True, None)
+    assert np.max(np.abs(u_fast - u_ref)) < 1e-12
+
+    # 2. General non-uniform pi without strata
+    pi_nu = rng.uniform(0.15, 0.85, size=pop_n)
+    u_fast = _pairwise_inv_pi_apply(
+        v_pack, fe[idx], g_cnt, 1.0 / pi_nu[idx],
+        pop_n=pop_n, n=n, uniform_pi=False,
+        st_s=None, st_pop_counts=None, st_samp_counts=None,
+    )
+    u_ref = naive_apply(v_pack, idx, fe[idx], pi_nu[idx], False, None)
+    assert np.max(np.abs(u_fast - u_ref)) < 1e-12
+
+    # 3. Cross-cutting strata including a singleton stratum
+    strata_cc = rng.integers(0, 4, size=pop_n)
+    strata_cc[0] = 99
+    idx_cc = np.sort(np.concatenate([[0], rng.choice(np.arange(1, pop_n), size=n - 1, replace=False)]))
+    st_s, st_pop, st_samp = _factorize_strata_for_ols(strata_cc, idx_cc, pop_n)
+    pi_cc = np.empty(pop_n, dtype=float)
+    for h in np.unique(strata_cc):
+        pi_cc[strata_cc == h] = np.sum(strata_cc[idx_cc] == h) / float(np.sum(strata_cc == h))
+    u_fast = _pairwise_inv_pi_apply(
+        v_pack, fe[idx_cc], g_cnt, 1.0 / pi_cc[idx_cc],
+        pop_n=pop_n, n=n, uniform_pi=False,
+        st_s=st_s, st_pop_counts=st_pop, st_samp_counts=st_samp,
+    )
+    u_ref = naive_apply(v_pack, idx_cc, fe[idx_cc], pi_cc[idx_cc], False, strata_cc)
+    assert np.max(np.abs(u_fast - u_ref)) < 1e-12
+
+
+def test_dsl_ols_cluster_robust_se_coverage_and_validation() -> None:
+    rng = np.random.default_rng(77)
+    n_clusters_pop = 60
+    cluster_size = 8
+    pop_n = n_clusters_pop * cluster_size
+    clusters = np.repeat(np.arange(n_clusters_pop), cluster_size)
+
+    # Singleton clusters match unclustered finite-pop SEs exactly
+    x_s = rng.normal(size=(120, 2))
+    y_s = 1.0 + 1.5 * x_s[:, 0] - 0.5 * x_s[:, 1] + rng.normal(scale=0.5, size=120)
+    yh_s = y_s + rng.normal(scale=0.3, size=120)
+    idx_s = np.sort(rng.choice(120, size=40, replace=False))
+    r_uncl = dsl_ols_regression(x_s, yh_s, y_s[idx_s], idx_s)
+    r_sing = dsl_ols_regression(x_s, yh_s, y_s[idx_s], idx_s, clusters=np.arange(120))
+    assert np.allclose(r_uncl.se_finite_pop, r_sing.se_finite_pop, atol=1e-12, rtol=1e-12)
+    assert r_sing.n_clusters == 40
+    assert r_sing.df == 39
+
+    # Validation checks
+    with pytest.raises(ValueError, match="length N"):
+        dsl_ols_regression(x_s, yh_s, y_s[idx_s], idx_s, clusters=np.arange(10))
+    with pytest.raises(ValueError, match="at least 2 sampled clusters"):
+        dsl_ols_regression(x_s, yh_s, y_s[idx_s], idx_s, clusters=np.zeros(120, dtype=int))
+
+    # Nominal ~95% coverage under strong intra-cluster correlation (superpop + cluster sampling)
+    beta_true = 2.0
+    covered_cl = 0
+    covered_uncl = 0
+    n_reps = 250
+    for rep in range(n_reps):
+        rr = np.random.default_rng(5000 + rep)
+        x_cl = rr.normal(size=n_clusters_pop)[clusters] + 0.5 * rr.normal(size=pop_n)
+        u_cl = rr.normal(scale=2.0, size=n_clusters_pop)[clusters]
+        y_cl = 1.0 + beta_true * x_cl + u_cl + rr.normal(scale=0.5, size=pop_n)
+        e_cl = rr.normal(scale=1.0, size=n_clusters_pop)[clusters] + rr.normal(scale=0.3, size=pop_n)
+        yh_cl = y_cl + e_cl
+        sampled_cls = rr.choice(n_clusters_pop, size=20, replace=False)
+        s_idx = np.concatenate(
+            [np.arange(c * cluster_size, (c + 1) * cluster_size) for c in sampled_cls]
+        )
+        res_cl = dsl_ols_regression(x_cl, yh_cl, y_cl[s_idx], s_idx, fpc=False, clusters=clusters)
+        res_un = dsl_ols_regression(x_cl, yh_cl, y_cl[s_idx], s_idx, fpc=False)
+        assert res_cl.n_clusters == 20
+        assert res_cl.df == 19
+        if res_cl.ci_t[1, 0] <= beta_true <= res_cl.ci_t[1, 1]:
+            covered_cl += 1
+        if res_un.ci_t[1, 0] <= beta_true <= res_un.ci_t[1, 1]:
+            covered_uncl += 1
+
+    cov_cl = covered_cl / float(n_reps)
+    cov_un = covered_uncl / float(n_reps)
+    assert 0.90 <= cov_cl <= 0.99, f"Expected nominal ~95% clustered coverage, got {cov_cl:.3f}"
+    assert cov_cl > cov_un + 0.25
+
+    # Also verify FWL fixed effects + clusters runs cleanly and respects df = n_clusters - 1
+    fe = np.tile(np.arange(4), pop_n // 4)
+    res_fe_cl = dsl_ols_regression(
+        x_cl[:, None], yh_cl, y_cl[s_idx], s_idx, fpc=True, fe_groups=fe, clusters=clusters
+    )
+    assert res_fe_cl.n_clusters == 20
+    assert res_fe_cl.df == 19
+    assert np.all(np.isfinite(res_fe_cl.se)) and np.all(res_fe_cl.se > 0.0)
+
+
+def test_stratified_power_tuning_dominates_plain_dsl_on_noisy_strata() -> None:
+    rng = np.random.default_rng(314)
+    pop_n = 600
+    strata = np.array([0] * 300 + [1] * 300)
+    y_true = rng.normal(10.0, 2.0, size=pop_n)
+    y_hat = np.empty(pop_n, dtype=float)
+    # Stratum 0: accurate proxy (optimal lambda ~ 1)
+    y_hat[:300] = y_true[:300] + rng.normal(0.0, 0.2, size=300)
+    # Stratum 1: pure noise proxy (optimal lambda ~ 0; plain lambda=1 inflates variance)
+    y_hat[300:] = rng.normal(10.0, 5.0, size=300)
+    true_mean = float(np.mean(y_true))
+
+    plain_ests: list[float] = []
+    tuned_ests: list[float] = []
+    last_tuned = None
+    last_plain = None
+    for rep in range(200):
+        rr = np.random.default_rng(7000 + rep)
+        i0 = rr.choice(np.arange(0, 300), size=40, replace=False)
+        i1 = rr.choice(np.arange(300, 600), size=40, replace=False)
+        s_idx = np.concatenate([i0, i1])
+        p = stratified_difference_estimate(y_hat, strata, y_true[s_idx], s_idx)
+        t = stratified_difference_estimate(
+            y_hat, strata, y_true[s_idx], s_idx, power_tune=True, crossfit=True, seed=rep
+        )
+        plain_ests.append(p.estimate)
+        tuned_ests.append(t.estimate)
+        last_plain = p
+        last_tuned = t
+
+    assert last_plain is not None and last_tuned is not None
+    assert last_plain.power_tuned is False and last_plain.lambda_by_stratum is None
+    assert last_tuned.power_tuned is True and last_tuned.crossfit is True
+    assert last_tuned.lambda_by_stratum is not None
+    assert last_tuned.lambda_by_stratum[0] > 0.8
+    assert last_tuned.lambda_by_stratum[1] < 0.25
+
+    var_plain = float(np.var(plain_ests, ddof=1))
+    var_tuned = float(np.var(tuned_ests, ddof=1))
+    assert var_tuned < 0.35 * var_plain
+    assert abs(float(np.mean(tuned_ests)) - true_mean) < 0.08
+
+    # Verify dsl_ppipp_estimate forwards power_tune / crossfit / clip_lambda cleanly
+    wrapped_plain = dsl_ppipp_estimate(y_hat, y_true[s_idx], s_idx, strata_all=strata)
+    assert wrapped_plain.estimate == pytest.approx(last_plain.estimate)
+    wrapped_tuned = dsl_ppipp_estimate(
+        y_hat, y_true[s_idx], s_idx, strata_all=strata, power_tune=True, crossfit=True, seed=199
+    )
+    assert wrapped_tuned.estimate == pytest.approx(last_tuned.estimate)
+    assert wrapped_tuned.power_tuned is True
+
+
+def test_fused_local_law_audit_and_fast_node_audit_exact_parity() -> None:
+    from treepo.local_law import (
+        LawKind,
+        LocalLawAuditRow,
+        audit_local_laws,
+        compute_influence_weighted_overlap,
+        local_law_objective_summary,
+    )
+    from treepo.sampling import apply_node_audit, sample_node_audit
+    from treepo.tree import build_balanced_tree_record, local_law_rows_from_tree_records
+
+    trees = [
+        build_balanced_tree_record(
+            f"t_{i}",
+            [
+                {"node_id": f"l_{j}", "text": f"x {j}", "metadata": {"proxy_loss": 0.1 * (j + 1), "oracle_loss": 0.12 * (j + 1)}}
+                for j in range(8)
+            ],
+            merge_metadata_fn=lambda l, r, lv, pos: {"proxy_loss": 0.05 * lv, "oracle_loss": 0.07 * lv},
+            metadata={"idx": i},
+        )
+        for i in range(4)
+    ]
+    rows = local_law_rows_from_tree_records(trees)
+    assert len(rows) == 4 * 15
+    design = sample_node_audit(len(rows), policy="fraction", fraction=0.25, seed=7)
+    audited = apply_node_audit(rows, design)
+    assert len(audited) == len(rows)
+    assert all(r.metadata["audit_policy"] == "fraction" for r in audited)
+
+    # Also test a row where effective_propensity != propensity across both objective modes
+    extra = (
+        LocalLawAuditRow(
+            row_id="custom:c2",
+            law_kind=LawKind.C2_IDEMPOTENCE,
+            proxy_loss=0.2,
+            oracle_loss=0.5,
+            observed=True,
+            propensity=0.2,
+            effective_propensity=0.4,
+            node_weight=2.0,
+            depth=2,
+        ),
+    )
+    mixed = audited + extra
+    for mode in ("corrected_local_law", "sampled_ipw"):
+        fused = audit_local_laws(mixed, objective_mode=mode, gamma_depth=0.85)
+        ref_obj = local_law_objective_summary(mixed, objective_mode=mode, gamma_depth=0.85).to_dict()
+        ref_ov = compute_influence_weighted_overlap(mixed).to_dict()
+        for k, v in ref_obj.items():
+            if isinstance(v, float):
+                assert fused["local_law_objective"][k] == pytest.approx(v, rel=1e-12, abs=1e-12)
+            else:
+                assert fused["local_law_objective"][k] == v
+        for k, v in ref_ov.items():
+            if isinstance(v, float):
+                assert fused["influence_weighted_overlap"][k] == pytest.approx(v, rel=1e-12, abs=1e-12)
+            else:
+                assert fused["influence_weighted_overlap"][k] == v

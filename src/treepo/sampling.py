@@ -18,6 +18,7 @@ from treepo.common import (
     MIN_PROPENSITY,
     AuditPolicyName,
     audit_sample_count,
+    finite_float,
 )
 from treepo.common import (
     jsonable as _jsonable,
@@ -365,8 +366,6 @@ def apply_node_audit(rows: Sequence[Any], design: NodeAuditDesign) -> tuple[Any,
     Row order must match the design's node population.
     """
 
-    from dataclasses import replace
-
     from treepo.local_law import LocalLawAuditRow
 
     row_list = list(rows or ())
@@ -374,7 +373,17 @@ def apply_node_audit(rows: Sequence[Any], design: NodeAuditDesign) -> tuple[Any,
         raise ValueError(
             f"design covers {design.population_size} nodes, got {len(row_list)} rows"
         )
+    prop = finite_float(design.propensity, name="propensity")
+    if prop <= 0.0 or prop > 1.0:
+        raise ValueError(f"propensity must be in (0, 1], got {design.propensity!r}")
+    eff_prop = prop if prop > MIN_PROPENSITY else MIN_PROPENSITY
+    policy = design.policy
+    seed = design.seed
+    sample_size = design.sample_size
+    fast_build = LocalLawAuditRow._with_audit_design
+
     out = []
+    append = out.append
     for row, observed in zip(row_list, design.observed):
         if not isinstance(row, LocalLawAuditRow):
             row = LocalLawAuditRow(**dict(row))
@@ -382,20 +391,15 @@ def apply_node_audit(rows: Sequence[Any], design: NodeAuditDesign) -> tuple[Any,
             raise ValueError(
                 f"audit design drew node {row.row_id} but the row has no oracle_loss"
             )
-        out.append(
-            replace(
+        append(
+            fast_build(
                 row,
-                observed=bool(observed),
-                propensity=float(design.propensity),
-                effective_propensity=None,
-                influence_weight=None,
-                oracle_loss=row.oracle_loss if observed else None,
-                metadata={
-                    **dict(row.metadata or {}),
-                    "audit_policy": design.policy,
-                    "audit_seed": design.seed,
-                    "audit_sample_size": design.sample_size,
-                },
+                observed=observed,
+                propensity=prop,
+                effective_propensity=eff_prop,
+                policy=policy,
+                seed=seed,
+                sample_size=sample_size,
             )
         )
     return tuple(out)

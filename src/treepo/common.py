@@ -10,10 +10,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Mapping, Tuple
+from typing import Any, Literal, Tuple
+
+_JSON_PRIMITIVE_TYPES = frozenset((str, int, float, bool, type(None)))
 
 
 MIN_PROPENSITY = 1e-12
@@ -47,15 +50,20 @@ def jsonable(value: Any) -> Any:
     else is returned unchanged.
     """
 
+    t = type(value)
+    if t in _JSON_PRIMITIVE_TYPES:
+        return value
+    if t is dict:
+        return {str(k): jsonable(v) for k, v in value.items()}
+    if t is list or t is tuple:
+        return [jsonable(v) for v in value]
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, Mapping):
         return {str(k): jsonable(v) for k, v in value.items()}
-    if isinstance(value, tuple):
-        return [jsonable(v) for v in value]
-    if isinstance(value, list):
+    if isinstance(value, (tuple, list)):
         return [jsonable(v) for v in value]
     if hasattr(value, "to_dict") and callable(value.to_dict):
         return jsonable(value.to_dict())

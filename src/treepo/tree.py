@@ -399,8 +399,22 @@ def local_law_rows_from_tree_records(
             (int(node.level) for node in record.nodes if node.level is not None),
             default=0,
         )
+        # Pre-index unique child sets once per tree in O(N) rather than scanning
+        # record.nodes for every node in _infer_law_kind (O(N^2)).
+        children_by_node: dict[str, set[str]] = {}
+        for tree_node in record.nodes:
+            nid = str(tree_node.node_id)
+            cset = children_by_node.setdefault(nid, set())
+            if tree_node.left_child_id is not None:
+                cset.add(str(tree_node.left_child_id))
+            if tree_node.right_child_id is not None:
+                cset.add(str(tree_node.right_child_id))
+            if tree_node.parent_id is not None:
+                children_by_node.setdefault(str(tree_node.parent_id), set()).add(nid)
+        tree_meta_json = jsonable(record.metadata)
+        tree_id_str = str(record.tree_id)
         for node in iter_tree_units(record, order="levels"):
-            node_meta = dict(node.metadata or {})
+            node_meta = node.metadata if isinstance(node.metadata, MappingABC) else {}
             proxy_loss = _first_present(node_meta, "proxy_loss", "local_law_proxy_loss")
             if proxy_loss is None:
                 continue
@@ -412,11 +426,20 @@ def local_law_rows_from_tree_records(
             )
             if observed and oracle_loss is None:
                 raise ValueError(f"observed local-law node {record.tree_id}:{node.node_id} requires oracle_loss")
-            law_kind = _first_present(node_meta, "law_kind", "local_law_kind") or _infer_law_kind(node, record)
+            law_kind = _first_present(node_meta, "law_kind", "local_law_kind")
+            if law_kind is None:
+                n_children = len(children_by_node.get(str(node.node_id), ()))
+                if n_children == 0:
+                    law_kind = "leaf_preservation"
+                elif n_children == 1:
+                    law_kind = "on_range_idempotence"
+                else:
+                    law_kind = "merge_preservation"
             law = LawKind.from_value(law_kind)
+            node_id_str = str(node.node_id)
             row_id = str(
                 _first_present(node_meta, "row_id", "local_law_row_id")
-                or f"{record.tree_id}:{node.node_id}:{law.value}"
+                or f"{tree_id_str}:{node_id_str}:{law.value}"
             )
             propensity = _float_or_default(
                 _first_present(node_meta, "propensity", "local_law_propensity"),
@@ -438,9 +461,9 @@ def local_law_rows_from_tree_records(
                     depth=0 if node.level is None else max_level - int(node.level),
                     metadata={
                         "tree_index": tree_idx,
-                        "tree_id": str(record.tree_id),
+                        "tree_id": tree_id_str,
                         "doc_id": record.doc_id,
-                        "node_id": str(node.node_id),
+                        "node_id": node_id_str,
                         "unit_id": record.unit_id(node.node_id),
                         "unit_type": str(node.unit_type),
                         "level": node.level,
@@ -448,7 +471,7 @@ def local_law_rows_from_tree_records(
                         "parent_id": node.parent_id,
                         "left_child_id": node.left_child_id,
                         "right_child_id": node.right_child_id,
-                        "tree_metadata": jsonable(record.metadata),
+                        "tree_metadata": dict(tree_meta_json) if isinstance(tree_meta_json, dict) else tree_meta_json,
                         "node_metadata": jsonable(node_meta),
                     },
                 )
@@ -524,69 +547,72 @@ def build_balanced_tree_record(
     if not raw_leaves:
         raise ValueError("build_balanced_tree_record requires at least one leaf")
 
-    normalized_leaves: list[TreeNode] = []
+    # Collect normalized leaf fields once so each leaf TreeNode is constructed
+    # a single time after parent_by_index is known.
+    leaf_specs: list[tuple[str, str, str, Any, Any, dict[str, Any]]] = []
     used_ids: set[str] = set()
     for idx, item in enumerate(raw_leaves):
         if isinstance(item, str):
-            base = TreeNode(
-                node_id=f"leaf_{idx}",
-                unit_type="leaf",
-                text=item,
-                level=0,
-                position=idx,
-            )
+            node_id = f"leaf_{idx}"
+            unit_type = "leaf"
+            leaf_text = item
+            leaf_label: Any = None
+            leaf_state: Any = None
+            leaf_meta: dict[str, Any] = {}
         elif isinstance(item, TreeNode):
-            base = item
+            node_id = str(item.node_id or "").strip() or f"leaf_{idx}"
+            unit_type = str(item.unit_type or "leaf")
+            leaf_text = str(item.text or "")
+            leaf_label = item.label
+            leaf_state = item.state
+            leaf_meta = dict(item.metadata or {})
         elif isinstance(item, MappingABC):
             row = dict(item)
             row.setdefault("node_id", f"leaf_{idx}")
             row.setdefault("unit_type", "leaf")
             base = TreeNode.from_value(row)
+            node_id = str(base.node_id or "").strip() or f"leaf_{idx}"
+            unit_type = str(base.unit_type or "leaf")
+            leaf_text = str(base.text or "")
+            leaf_label = base.label
+            leaf_state = base.state
+            leaf_meta = dict(base.metadata or {})
         else:
             base = TreeNode.from_value(item)
-        node_id = str(base.node_id or "").strip() or f"leaf_{idx}"
+            node_id = str(base.node_id or "").strip() or f"leaf_{idx}"
+            unit_type = str(base.unit_type or "leaf")
+            leaf_text = str(base.text or "")
+            leaf_label = base.label
+            leaf_state = base.state
+            leaf_meta = dict(base.metadata or {})
         if node_id in used_ids:
             raise ValueError(f"duplicate leaf node_id in build_balanced_tree_record: {node_id!r}")
         used_ids.add(node_id)
-        normalized_leaves.append(
-            TreeNode(
-                node_id=node_id,
-                unit_type=str(base.unit_type or "leaf"),
-                text=str(base.text or ""),
-                level=0,
-                position=idx,
-                parent_id=None,
-                left_child_id=None,
-                right_child_id=None,
-                label=base.label,
-                state=base.state,
-                metadata=dict(base.metadata or {}),
-            )
-        )
+        leaf_specs.append((node_id, unit_type, leaf_text, leaf_label, leaf_state, leaf_meta))
 
     full_text = (
         str(text)
         if text is not None
-        else str(join_text).join(leaf.text for leaf in normalized_leaves)
+        else str(join_text).join(spec[2] for spec in leaf_specs)
     )
     resolved_doc_id = str(tree_id) if doc_id is None else str(doc_id)
     record_meta = dict(metadata or {})
 
-    if len(normalized_leaves) == 1:
-        only = normalized_leaves[0]
-        resolved_root_label = root_label if root_label is not None else only.label
+    if len(leaf_specs) == 1:
+        node_id, _, leaf_text, leaf_label, leaf_state, leaf_meta = leaf_specs[0]
+        resolved_root_label = root_label if root_label is not None else leaf_label
         singleton_root = TreeNode(
-            node_id=only.node_id,
+            node_id=node_id,
             unit_type="root",
-            text=only.text if only.text else full_text,
+            text=leaf_text if leaf_text else full_text,
             level=0,
             position=0,
             parent_id=None,
             left_child_id=None,
             right_child_id=None,
-            label=only.label if only.label is not None else resolved_root_label,
-            state=only.state,
-            metadata=dict(only.metadata or {}),
+            label=leaf_label if leaf_label is not None else resolved_root_label,
+            state=leaf_state,
+            metadata=leaf_meta,
         )
         return TreeRecord(
             tree_id=str(tree_id),
@@ -597,16 +623,17 @@ def build_balanced_tree_record(
             metadata=record_meta,
         )
 
-    pairs = merge_order(len(normalized_leaves), schedule="balanced")
-    total_nodes = len(normalized_leaves) + len(pairs)
+    n_leaves = len(leaf_specs)
+    pairs = merge_order(n_leaves, schedule="balanced")
+    total_nodes = n_leaves + len(pairs)
     node_levels: list[int] = [0] * total_nodes
-    level_counts: dict[int, int] = {0: len(normalized_leaves)}
-    node_ids: list[str] = [leaf.node_id for leaf in normalized_leaves]
+    level_counts: dict[int, int] = {0: n_leaves}
+    node_ids: list[str] = [spec[0] for spec in leaf_specs]
     parent_by_index: list[str | None] = [None] * total_nodes
     children_by_merge: list[tuple[int, int]] = []
 
     for merge_idx, (left_idx, right_idx) in enumerate(pairs):
-        node_idx = len(normalized_leaves) + merge_idx
+        node_idx = n_leaves + merge_idx
         level = max(node_levels[left_idx], node_levels[right_idx]) + 1
         node_levels[node_idx] = level
         pos = level_counts.get(level, 0)
@@ -621,27 +648,26 @@ def build_balanced_tree_record(
         parent_by_index[right_idx] = candidate_id
         children_by_merge.append((left_idx, right_idx))
 
-    built_nodes: list[TreeNode] = []
-    for idx, leaf in enumerate(normalized_leaves):
-        built_nodes.append(
-            TreeNode(
-                node_id=leaf.node_id,
-                unit_type=leaf.unit_type,
-                text=leaf.text,
-                level=0,
-                position=idx,
-                parent_id=parent_by_index[idx],
-                left_child_id=None,
-                right_child_id=None,
-                label=leaf.label,
-                state=leaf.state,
-                metadata=dict(leaf.metadata or {}),
-            )
+    built_nodes: list[TreeNode] = [
+        TreeNode(
+            node_id=node_id,
+            unit_type=unit_type,
+            text=leaf_text,
+            level=0,
+            position=idx,
+            parent_id=parent_by_index[idx],
+            left_child_id=None,
+            right_child_id=None,
+            label=leaf_label,
+            state=leaf_state,
+            metadata=leaf_meta,
         )
+        for idx, (node_id, unit_type, leaf_text, leaf_label, leaf_state, leaf_meta) in enumerate(leaf_specs)
+    ]
 
     pos_counters: dict[int, int] = {}
     for merge_idx, (left_idx, right_idx) in enumerate(children_by_merge):
-        node_idx = len(normalized_leaves) + merge_idx
+        node_idx = n_leaves + merge_idx
         left_node = built_nodes[left_idx]
         right_node = built_nodes[right_idx]
         level = node_levels[node_idx]
