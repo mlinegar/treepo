@@ -107,8 +107,9 @@ inner-loop tokenization.
 ## Atomic Spans
 
 Pass `atomic_spans=[(start_0, end_0), ...]` (e.g., quasi-sentences in Manifesto
-RILE corpora or pre-segmented clauses) to forbid splits inside atomic units
-unless a single atomic span exceeds `max_size` and `hard_split_fallback=True`.
+RILE corpora or pre-segmented clauses) to strictly forbid interior splits inside
+atomic units; even if a single atomic span exceeds `max_size`, it stays intact
+so exact unit-level attribution is never broken.
 Each resulting `TextChunk` records `atomic_span_range=(first_idx, last_idx_exclusive)`.
 
 ## Canonical `TreeRecord` Bridge

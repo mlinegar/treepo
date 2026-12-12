@@ -853,3 +853,17 @@ def test_config_and_input_validation() -> None:
         chunk_document("hello", atomic_spans=[(0, 10)])
     with pytest.raises(ValueError, match="overlapping"):
         chunk_document("hello world", atomic_spans=[(0, 6), (4, 11)])
+
+
+def test_chunk_wrappers_reject_unknown_kwargs() -> None:
+    """DEF-20: batch and tree-record wrappers must reject misspelled chunk kwargs."""
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        chunk_documents_batch(["hello world"], target_chars=50)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        chunk_documents_batch([], target_chars=50)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        chunk_to_tree_record("t0", "hello world", target_chars=50)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        chunk_batch_to_tree_records(["t0"], ["hello world"], target_chars=50)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        chunk_batch_to_tree_records([], [], target_chars=50)

@@ -85,10 +85,11 @@ pathwise theorem on every tree:
 
 $$\mathbf{1}\{Z \not\sim_\varepsilon X\} \le \mathbf{1}\{F_T \ge 1\} \le F_T.$$
 
-The returned `FirstExitResult` exposes `root_failed`, `f_total`, `f_leaf`,
-`f_merge`, `f_resummary`, `by_height`, `eligible_by_node`, `v_by_node`,
-`repaired_after_failure`, and `identity_holds`. Duplicate child edges, cycles,
-missing children, and missing/multiple roots are rejected loudly.
+The returned `FirstExitResult` exposes `root_insufficient`, `root_sufficient`,
+`f_total`, `f_leaf`, `f_merge`, `f_resummary`, `by_height`,
+`eligible_indicators`, `v_indicators`, `repaired_after_failure`, and
+`pathwise_identity_holds`. Duplicate child edges, cycles, missing children,
+and missing/multiple roots are rejected loudly.
 
 ### 2. Horvitz--Thompson Call-Audit Total (`ht_document_failure_total`)
 
@@ -100,7 +101,7 @@ $$\widehat{F}_i = \sum_{u : \rho_{iu} > 0} \frac{A_{iu}}{\rho_{iu}} V_{iu}.$$
 
 Calls with $\rho_{iu} = 0$ are explicitly tracked as uncovered calls, returning
 the exact Proposition 1 bias term `prop1_bias = -uncovered_true_failures`
-($-\sum_{u : \rho_{iu} = 0} V_{iu}$) alongside `ht_total`, `min_positive_rho`,
+($-\sum_{u : \rho_{iu} = 0} V_{iu}$) alongside `f_hat`, `min_positive_rho`,
 `max_weight`, and `mean_sampled_weight`.
 
 ### 3. Sampling Tree Calls (`sample_tree_call_audit`)

@@ -2960,25 +2960,37 @@ def chunk_document(
     )
 
 
-def chunk_documents_batch(
-    texts: Sequence[str],
-    config: ChunkingConfig | None = None,
-    *,
-    tokenizer: Any = None,
-    atomic_spans_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
-    **chunk_kwargs: Any,
-) -> list[list[TextChunk]]:
-    """Chunk a batch of documents, exploiting HF Rust Rayon ``encode_batch`` in token mode."""
-    text_list = list(texts)
-    if not text_list:
-        return []
+_ALLOWED_CHUNK_KWARGS: frozenset[str] = frozenset(
+    {
+        "target_size",
+        "max_size",
+        "min_size",
+        "algorithm",
+        "unit",
+        "overlap",
+        "respect_headings",
+        "merge_small_sections",
+        "balance_weight",
+        "boundary_weight",
+        "cohesion_weight",
+        "cohesion_buckets",
+        "cohesion_window",
+        "hard_split_fallback",
+        "strict_token_limit",
+    }
+)
 
-    if atomic_spans_list is not None and len(atomic_spans_list) != len(text_list):
-        raise ValueError(
-            f"atomic_spans_list length ({len(atomic_spans_list)}) must match texts ({len(text_list)})"
-        )
 
-    cfg = _resolve_config(
+def _resolve_chunk_kwargs(
+    fn_name: str,
+    config: ChunkingConfig | None,
+    chunk_kwargs: Mapping[str, Any],
+) -> ChunkingConfig:
+    unknown = sorted(set(chunk_kwargs) - _ALLOWED_CHUNK_KWARGS)
+    if unknown:
+        joined = ", ".join(repr(k) for k in unknown)
+        raise TypeError(f"{fn_name}() got unexpected keyword argument(s): {joined}")
+    return _resolve_config(
         config,
         target_size=chunk_kwargs.get("target_size"),
         max_size=chunk_kwargs.get("max_size"),
@@ -2996,6 +3008,28 @@ def chunk_documents_batch(
         hard_split_fallback=chunk_kwargs.get("hard_split_fallback"),
         strict_token_limit=chunk_kwargs.get("strict_token_limit"),
     )
+
+
+def chunk_documents_batch(
+    texts: Sequence[str],
+    config: ChunkingConfig | None = None,
+    *,
+    tokenizer: Any = None,
+    atomic_spans_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+    **chunk_kwargs: Any,
+) -> list[list[TextChunk]]:
+    """Chunk a batch of documents, exploiting HF Rust Rayon ``encode_batch`` in token mode."""
+    text_list = list(texts)
+    if not text_list:
+        _resolve_chunk_kwargs("chunk_documents_batch", config, chunk_kwargs)
+        return []
+
+    if atomic_spans_list is not None and len(atomic_spans_list) != len(text_list):
+        raise ValueError(
+            f"atomic_spans_list length ({len(atomic_spans_list)}) must match texts ({len(text_list)})"
+        )
+
+    cfg = _resolve_chunk_kwargs("chunk_documents_batch", config, chunk_kwargs)
 
     token_indices: list[TokenOffsetIndex | None]
     if cfg.unit == "tokens" and tokenizer is not None:
@@ -3061,24 +3095,7 @@ def chunk_to_tree_record(
     """Chunk ``text`` and build a canonical balanced binary :class:`treepo.TreeRecord`."""
     from treepo.tree import TreeNode, build_balanced_tree_record
 
-    cfg = _resolve_config(
-        config,
-        target_size=chunk_kwargs.get("target_size"),
-        max_size=chunk_kwargs.get("max_size"),
-        min_size=chunk_kwargs.get("min_size"),
-        algorithm=chunk_kwargs.get("algorithm"),
-        unit=chunk_kwargs.get("unit"),
-        overlap=chunk_kwargs.get("overlap"),
-        respect_headings=chunk_kwargs.get("respect_headings"),
-        merge_small_sections=chunk_kwargs.get("merge_small_sections"),
-        balance_weight=chunk_kwargs.get("balance_weight"),
-        boundary_weight=chunk_kwargs.get("boundary_weight"),
-        cohesion_weight=chunk_kwargs.get("cohesion_weight"),
-        cohesion_buckets=chunk_kwargs.get("cohesion_buckets"),
-        cohesion_window=chunk_kwargs.get("cohesion_window"),
-        hard_split_fallback=chunk_kwargs.get("hard_split_fallback"),
-        strict_token_limit=chunk_kwargs.get("strict_token_limit"),
-    )
+    cfg = _resolve_chunk_kwargs("chunk_to_tree_record", config, chunk_kwargs)
     chunks = _chunk_document_impl(
         text,
         cfg,
@@ -3191,26 +3208,10 @@ def chunk_batch_to_tree_records(
             f"tree_ids length ({len(id_list)}) must match texts length ({len(text_list)})"
         )
     if not text_list:
+        _resolve_chunk_kwargs("chunk_batch_to_tree_records", config, chunk_kwargs)
         return []
 
-    cfg = _resolve_config(
-        config,
-        target_size=chunk_kwargs.get("target_size"),
-        max_size=chunk_kwargs.get("max_size"),
-        min_size=chunk_kwargs.get("min_size"),
-        algorithm=chunk_kwargs.get("algorithm"),
-        unit=chunk_kwargs.get("unit"),
-        overlap=chunk_kwargs.get("overlap"),
-        respect_headings=chunk_kwargs.get("respect_headings"),
-        merge_small_sections=chunk_kwargs.get("merge_small_sections"),
-        balance_weight=chunk_kwargs.get("balance_weight"),
-        boundary_weight=chunk_kwargs.get("boundary_weight"),
-        cohesion_weight=chunk_kwargs.get("cohesion_weight"),
-        cohesion_buckets=chunk_kwargs.get("cohesion_buckets"),
-        cohesion_window=chunk_kwargs.get("cohesion_window"),
-        hard_split_fallback=chunk_kwargs.get("hard_split_fallback"),
-        strict_token_limit=chunk_kwargs.get("strict_token_limit"),
-    )
+    cfg = _resolve_chunk_kwargs("chunk_batch_to_tree_records", config, chunk_kwargs)
 
     token_indices: list[TokenOffsetIndex | None]
     if cfg.unit == "tokens" and tokenizer is not None:
