@@ -22,6 +22,9 @@ _LAZY_EXPORTS = {
     "normalize_g_mode": ("treepo.methods.contracts", "normalize_g_mode"),
     "oracle_vector_l1": ("treepo.forest", "oracle_vector_l1"),
     "Candidate": ("treepo.methods.preference", "Candidate"),
+    "chunk_document": ("treepo.chunking", "chunk_document"),
+    "chunk_to_tree_record": ("treepo.chunking", "chunk_to_tree_record"),
+    "chunking": ("treepo.chunking", None),
     "PreferenceDataset": ("treepo.methods.preference", "PreferenceDataset"),
     "PreferenceRecord": ("treepo.methods.preference", "PreferenceRecord"),
     "ComposableStatistic": ("treepo.statistic", "ComposableStatistic"),
@@ -41,7 +44,8 @@ def __getattr__(name: str):
     from importlib import import_module
 
     module_name, attr_name = _LAZY_EXPORTS[name]
-    value = getattr(import_module(module_name), attr_name)
+    module = import_module(module_name)
+    value = module if attr_name is None else getattr(module, attr_name)
     globals()[name] = value
     return value
 
@@ -49,6 +53,9 @@ def __getattr__(name: str):
 __all__ = [
     "__version__",
     "align_model_artifacts",
+    "chunk_document",
+    "chunk_to_tree_record",
+    "chunking",
     "Candidate",
     "ComposableStatistic",
     "PreferenceDataset",

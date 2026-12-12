@@ -57,6 +57,10 @@ areas:
     status: ready
     package: treepo.dsl
     note: Core-light design-based finite-population inference (SRSWOR difference, PPI++/GREG cross-fit, disagreement-stratified allocation, and moment-equation DSL OLS with FWL fixed effects).
+  - id: chunking
+    status: ready
+    package: treepo.chunking
+    note: Core-light, structure-aware document partitioning (Knuth-Plass balanced DP, priority-snapping greedy hierarchy, section-aligned splitting, pure-NumPy lexical cohesion, single-pass token offset indexing, and TreeRecord bridging) without optional dependencies.
   - id: app_families
     status: extension
     note: Application-specific runtimes register downstream; the optimizer-backed DSPy joint-f/shared-g family is built in behind treepo[dspy].
@@ -102,6 +106,10 @@ entries:
     target: treepo.dsl
     class: package
     note: Core-light finite-population design-based inference (DSL, PPI++, disagreement stratification, and FWL moment-equation OLS) without optional dependencies.
+  - path: src/treepo/chunking.py
+    target: treepo.chunking
+    class: package
+    note: Core-light high-speed structure-aware document chunking, single-pass token offset indexing, and balanced TreeRecord construction without optional dependencies.
   - path: scripts/start_vllm.sh
     target: scripts/start_vllm.sh
     class: shim

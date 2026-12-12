@@ -141,6 +141,7 @@ def _is_core_light_path(path: Path) -> bool:
         "_math_stats.py",
         "audit.py",
         "certificate.py",
+        "chunking.py",
         "common.py",
         "dsl.py",
         "local_law.py",
