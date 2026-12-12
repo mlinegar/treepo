@@ -21,6 +21,10 @@ G_MODE_FIXED = "fixed"
 G_MODE_LEARNED = "learned"
 G_MODES = (G_MODE_IDENTITY, G_MODE_FIXED, G_MODE_LEARNED)
 
+F_MODE_TRAINED = "trained"
+F_MODE_FROZEN = "frozen"
+F_MODES = (F_MODE_TRAINED, F_MODE_FROZEN)
+
 
 def normalize_g_mode(value: Any) -> str:
     """Return the package-wide shared state-operator execution policy."""
@@ -28,6 +32,15 @@ def normalize_g_mode(value: Any) -> str:
     mode = str(value or G_MODE_LEARNED).strip().lower()
     if mode not in G_MODES:
         raise ValueError(f"g_mode must be one of {G_MODES!r}, got {value!r}")
+    return mode
+
+
+def normalize_f_mode(value: Any) -> str:
+    """Return the readout execution policy (``trained`` or ``frozen``)."""
+
+    mode = str(value or F_MODE_TRAINED).strip().lower()
+    if mode not in F_MODES:
+        raise ValueError(f"f_mode must be one of {F_MODES!r}, got {value!r}")
     return mode
 
 
@@ -124,6 +137,11 @@ class CTreePOLearningSpec:
     # and keeps exactly one source f while selecting either that source g or
     # the canonical identity g. Appended for positional compatibility.
     artifact_alignment: Mapping[str, Any] = field(default_factory=dict)
+    # Readout training policy: ``trained`` runs train_f on odd iterations;
+    # ``frozen`` preserves f unchanged while still allowing train_g on even
+    # iterations (e.g. optimizing g against a fixed scorer). Appended for
+    # positional compatibility.
+    f_mode: str = F_MODE_TRAINED
 
     def __post_init__(self) -> None:
         raw = self.oracle_targets
@@ -131,6 +149,8 @@ class CTreePOLearningSpec:
         object.__setattr__(self, "oracle_targets", normalized)
         g_mode = normalize_g_mode(self.g_mode)
         object.__setattr__(self, "g_mode", g_mode)
+        f_mode = normalize_f_mode(self.f_mode)
+        object.__setattr__(self, "f_mode", f_mode)
         if not isinstance(self.artifact_alignment, Mapping):
             raise TypeError("artifact_alignment must be a mapping")
         object.__setattr__(self, "artifact_alignment", dict(self.artifact_alignment or {}))
@@ -175,6 +195,7 @@ class CTreePOLearningSpec:
                 None if self.local_law_weight is None else float(self.local_law_weight)
             ),
             "g_mode": str(self.g_mode),
+            "f_mode": str(self.f_mode),
             "artifact_alignment": jsonable(dict(self.artifact_alignment or {})),
         }
         if self.oracle_targets:
@@ -234,6 +255,7 @@ class CTreePOLearningSpec:
                 if payload.get("local_law_weight") is None
                 else float(payload["local_law_weight"])
             ),
+            f_mode=normalize_f_mode(payload.get("f_mode")),
         )
 
 
@@ -260,8 +282,64 @@ class FitResult:
             "manifest_path": self.manifest_path,
         }
 
+    @property
+    def scores(self) -> Any:
+        """Lightweight view over the final evaluation predictions.
+
+        Returns a 1D ``numpy.ndarray`` of floats (``nan`` for missing/abstained
+        entries) for scalar or K=1 predictions, or a ``list[dict[str, float | None] | None]``
+        for multi-coordinate named-vector predictions (K > 1).
+        """
+        import json
+        from pathlib import Path
+        import numpy as np
+
+        rows: list[Mapping[str, Any]] = []
+        if self.history:
+            last = self.history[-1]
+            if isinstance(last, Mapping):
+                extra = last.get("extra")
+                if isinstance(extra, Mapping) and extra.get("prediction_rows"):
+                    rows = list(extra["prediction_rows"])
+        if not rows:
+            pred_files = list((self.artifacts or {}).get("prediction_records") or ())
+            if pred_files:
+                last_path = Path(str(pred_files[-1]))
+                if last_path.is_file():
+                    rows = [
+                        json.loads(line)
+                        for line in last_path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+        if not rows:
+            return np.asarray([], dtype=float)
+        has_multidim = any(
+            isinstance(row.get("prediction_by_target"), Mapping)
+            and len(row.get("prediction_by_target") or {}) > 1
+            for row in rows
+        )
+        if has_multidim:
+            return [
+                dict(row["prediction_by_target"])
+                if isinstance(row.get("prediction_by_target"), Mapping)
+                else None
+                for row in rows
+            ]
+        values = []
+        for row in rows:
+            scalar = row.get("prediction_scalar")
+            if scalar is None:
+                pred_map = row.get("prediction_by_target")
+                if isinstance(pred_map, Mapping) and len(pred_map) == 1:
+                    scalar = next(iter(pred_map.values()))
+            values.append(float("nan") if scalar is None else float(scalar))
+        return np.asarray(values, dtype=float)
+
 
 __all__ = [
+    "F_MODES",
+    "F_MODE_FROZEN",
+    "F_MODE_TRAINED",
     "FitResult",
     "CTreePOLearningSpec",
     "FamilyRuntime",
@@ -273,5 +351,6 @@ __all__ = [
     "OracleTargetSpec",
     "ObjectiveSpec",
     "jsonable",
+    "normalize_f_mode",
     "normalize_g_mode",
 ]

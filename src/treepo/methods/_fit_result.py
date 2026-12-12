@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import gzip
 import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -46,6 +47,7 @@ def build_result(
     grid_axes: Mapping[str, Any] | None = None,
     supervision: Mapping[str, Any] | None = None,
     wall_seconds: float | None = None,
+    runtime_backend_defaults: Mapping[str, Any] | None = None,
 ) -> Any:
     last = records[-1] if records else None
     error = (last.extra or {}).get("error") if last is not None else None
@@ -65,6 +67,18 @@ def build_result(
     prediction_records = collect_prediction_records(output_dir)
     if prediction_records:
         artifacts["prediction_records"] = prediction_records
+    compress_traces = bool(dict(getattr(spec, "backend_config", None) or {}).get("compress_traces"))
+    write_tree_traces(output_dir, records, compress=compress_traces)
+    tree_trace_files = collect_tree_traces(output_dir)
+    if tree_trace_files:
+        artifacts["tree_traces"] = tree_trace_files
+    write_call_audit_records(output_dir, records)
+    call_audit_files = collect_call_audit_records(output_dir)
+    if call_audit_files:
+        artifacts["call_audit_records"] = call_audit_files
+    llm_telemetry = (last.extra or {}).get("llm_telemetry") if last is not None else None
+    if llm_telemetry:
+        artifacts["llm_telemetry"] = dict(llm_telemetry)
     statistic_artifact = (last.extra or {}).get("statistic") if last is not None else None
     if statistic_artifact:
         artifacts["statistic"] = statistic_artifact
@@ -144,7 +158,7 @@ def build_result(
     if results_path is not None:
         summary["results_path"] = str(results_path)
         artifacts["results_json"] = str(results_path)
-    return FitResult(
+    result = FitResult(
         status=status,
         metrics=metrics,
         artifacts=artifacts,
@@ -152,6 +166,12 @@ def build_result(
         summary=summary,
         manifest_path=str(manifest_path) if manifest_path is not None else None,
     )
+    if runtime_backend_defaults:
+        # Attached outside dataclass fields so JSON/asdict serialization stays
+        # untouched while in-memory treepo.predict(eval_data, fit_res) can reuse
+        # non-serializable callbacks and client configuration seamlessly.
+        object.__setattr__(result, "_runtime_backend_defaults", dict(runtime_backend_defaults))
+    return result
 
 
 def _shared_g_evidence(mode: str, artifact: Any) -> tuple[bool, bool, str]:
@@ -617,11 +637,81 @@ def write_prediction_records(output_dir: Path, records: Sequence[Any]) -> None:
         )
 
 
+def collect_tree_traces(output_dir: Path) -> list[str]:
+    """Return per-iteration tree execution trace JSONL(.gz) paths."""
+    trace_dir = output_dir / "tree_traces"
+    if not trace_dir.exists():
+        return []
+    paths = list(trace_dir.glob("iter_*_tree_traces.jsonl")) + list(
+        trace_dir.glob("iter_*_tree_traces.jsonl.gz")
+    )
+    return sorted(str(p) for p in paths)
+
+
+def write_tree_traces(
+    output_dir: Path,
+    records: Sequence[Any],
+    *,
+    compress: bool = False,
+) -> None:
+    trace_dir = output_dir / "tree_traces"
+    for record in records:
+        traces = (getattr(record, "extra", None) or {}).get("tree_traces") or []
+        if not traces:
+            continue
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        suffix = ".jsonl.gz" if compress else ".jsonl"
+        path = trace_dir / f"iter_{int(record.iteration):02d}_tree_traces{suffix}"
+        lines = (
+            "\n".join(json.dumps(row, sort_keys=True, default=json_default) for row in traces)
+            + "\n"
+        )
+        if compress:
+            with gzip.open(path, "wt", encoding="utf-8") as handle:
+                handle.write(lines)
+        else:
+            path.write_text(lines, encoding="utf-8")
+
+
+def collect_call_audit_records(output_dir: Path) -> list[str]:
+    """Return per-iteration call-audit JSONL paths."""
+    audit_dir = output_dir / "audit_records"
+    if not audit_dir.exists():
+        return []
+    return sorted(str(p) for p in audit_dir.glob("iter_*_call_audit.jsonl"))
+
+
+def write_call_audit_records(output_dir: Path, records: Sequence[Any]) -> None:
+    audit_dir = output_dir / "audit_records"
+    for record in records:
+        rows = (getattr(record, "extra", None) or {}).get("call_audit_records") or []
+        if not rows:
+            continue
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        path = audit_dir / f"iter_{int(record.iteration):02d}_call_audit.jsonl"
+        enriched = []
+        for row in rows:
+            payload = dict(row)
+            payload.setdefault("iteration", int(record.iteration))
+            payload.setdefault("stage_name", str(record.stage_name))
+            payload.setdefault("family", str(record.family))
+            enriched.append(payload)
+        path.write_text(
+            "\n".join(json.dumps(row, sort_keys=True, default=json_default) for row in enriched)
+            + "\n",
+            encoding="utf-8",
+        )
+
+
 __all__ = [
     "build_result",
+    "collect_call_audit_records",
     "collect_prediction_records",
+    "collect_tree_traces",
     "final_metrics",
     "g_contract_payload",
     "split_metrics_payload",
+    "write_call_audit_records",
     "write_prediction_records",
+    "write_tree_traces",
 ]

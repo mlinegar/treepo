@@ -367,7 +367,13 @@ def _tree_node_targets(
 
     if include_merges:
         for position, value in _merge_targets_by_position(
-            tree, config, width=width, leaves=leaves, leaf_count=leaf_count
+            tree,
+            config,
+            width=width,
+            leaves=leaves,
+            leaf_count=leaf_count,
+            index=index,
+            allowed_units=allowed_units,
         ):
             if position != root_position:
                 targets[position] = value
@@ -382,6 +388,8 @@ def _merge_targets_by_position(
     width: int,
     leaves: tuple[Any, ...],
     leaf_count: int,
+    index: int = 0,
+    allowed_units: frozenset[str] | None = None,
 ) -> list[tuple[int, list[float]]]:
     """Match stored internal nodes to trace positions by contiguous leaf span."""
 
@@ -436,10 +444,21 @@ def _merge_targets_by_position(
         span: position for position, span in enumerate(trace_spans) if position >= leaf_count
     }
 
+    from treepo.methods._grid_axes import tree_doc_id
+
+    doc_id = tree_doc_id(tree, index)
     out: list[tuple[int, list[float]]] = []
     for node in record.nodes:
         if not node.has_children():
             continue
+        if allowed_units is not None:
+            nid = str(node.node_id)
+            unit_keys = {f"{doc_id}::{nid}", f"{record.tree_id}::{nid}", record.unit_id(nid)}
+            meta_uid = (node.metadata or {}).get("unit_id")
+            if meta_uid is not None and str(meta_uid).strip():
+                unit_keys.add(str(meta_uid).strip())
+            if unit_keys.isdisjoint(allowed_units):
+                continue
         span = span_of(str(node.node_id))
         if span is None:
             continue

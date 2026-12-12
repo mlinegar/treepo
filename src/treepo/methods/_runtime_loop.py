@@ -7,14 +7,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from treepo.local_law import local_law_objective_summary
+from treepo.local_law import audit_local_laws
 from treepo.methods._runtime_evaluation import evaluate_splits
 from treepo.methods._runtime_types import IterationRecord
 from treepo.methods.contracts import (
+    F_MODE_FROZEN,
+    F_MODE_TRAINED,
     G_MODE_FIXED,
     G_MODE_IDENTITY,
     G_MODE_LEARNED,
     FamilyRuntime,
+    normalize_f_mode,
     normalize_g_mode,
 )
 from treepo.statistic import family_statistic
@@ -222,10 +225,9 @@ def statistic_payload(
     rows = list(statistic.local_law_rows(list(eval_trees or ())))
     if rows:
         gamma_depth = float(objective.gamma_depth) if objective is not None else 1.0
-        payload["local_law_summary"] = local_law_objective_summary(
-            rows,
-            gamma_depth=gamma_depth,
-        ).to_dict()
+        audit = audit_local_laws(rows, gamma_depth=gamma_depth)
+        payload["local_law_summary"] = dict(audit["local_law_objective"])
+        payload["by_law_kind"] = dict(audit.get("by_law_kind") or {})
         payload["local_law_row_count"] = int(len(rows))
         payload["local_law_gamma_depth"] = gamma_depth
     return payload
@@ -248,6 +250,7 @@ def run_alternating_family(
     objective: Any = None,
     reporting_oracle_targets: Sequence[Any] = (),
     g_mode: str = G_MODE_LEARNED,
+    f_mode: str = F_MODE_TRAINED,
     topology_contract: Mapping[str, Any] | None = None,
 ) -> list[IterationRecord]:
     """Run a compact alternating loop over a public ``FamilyRuntime``."""
@@ -255,7 +258,12 @@ def run_alternating_family(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     mode = normalize_g_mode(g_mode)
+    resolved_f_mode = normalize_f_mode(f_mode)
     f_artifact = f_init
+    if resolved_f_mode == F_MODE_FROZEN and f_artifact is None:
+        frozen_hook = getattr(family, "initial_frozen_f_artifact", None)
+        if callable(frozen_hook):
+            f_artifact = frozen_hook(output_dir=output_dir)
     g_artifact = resolve_g_artifact(mode, g_init)
     if mode == G_MODE_FIXED:
         family.validate_artifact(kind="g", artifact=g_artifact)
@@ -268,6 +276,8 @@ def run_alternating_family(
     max_k = max(0, int(max_iterations))
     for k in range(max_k + 1):
         if mode != G_MODE_LEARNED and trains_g_at_iteration(k):
+            continue
+        if resolved_f_mode == F_MODE_FROZEN and trains_f_at_iteration(k):
             continue
         trained = "none"
         g_update_performed: bool | None = None
@@ -318,6 +328,21 @@ def run_alternating_family(
             extra["g_update_signal"] = str(g_update_signal)
         if prediction_rows:
             extra["prediction_rows"] = prediction_rows
+        get_traces = getattr(family, "last_eval_traces", None)
+        if callable(get_traces):
+            eval_traces = get_traces()
+            if eval_traces:
+                extra["tree_traces"] = eval_traces
+        get_audits = getattr(family, "last_eval_call_audit_records", None)
+        if callable(get_audits):
+            eval_audits = get_audits()
+            if eval_audits:
+                extra["call_audit_records"] = eval_audits
+        get_telemetry = getattr(family, "last_eval_telemetry", None)
+        if callable(get_telemetry):
+            eval_telemetry = get_telemetry()
+            if eval_telemetry:
+                extra["llm_telemetry"] = eval_telemetry
         stats = statistic_payload(
             family=family,
             f_artifact=f_artifact,

@@ -132,6 +132,7 @@ def _prediction_rows(
                 prediction,
                 report_names,
                 source="model prediction",
+                allow_missing=partial_truth,
             )
             reporting_truth_vector = _truth_vector(
                 tree,
@@ -257,6 +258,7 @@ def _joint_l1_metrics(
                 prediction,
                 target_names,
                 source="model prediction",
+                allow_missing=partial_truth,
             )
             observed = _truth_vector(
                 tree,
@@ -286,10 +288,15 @@ def _joint_l1_metrics(
                 observed = [scalar_target] if scalar_target is not None else None
         if predicted is None or observed is None:
             continue
-        if partial_truth and any(item is None for item in observed):
-            # Partial truth: the L1 distance over the observed coordinates only.
-            pairs = [(p, t) for p, t in zip(predicted, observed) if t is not None]
-            distances.append(float(sum(abs(float(p) - float(t)) for p, t in pairs)))
+        if partial_truth and (
+            any(item is None for item in observed) or any(item is None for item in predicted)
+        ):
+            # Partial truth/prediction: L1 distance over mutually observed coordinates only.
+            pairs = [
+                (p, t) for p, t in zip(predicted, observed) if p is not None and t is not None
+            ]
+            if pairs:
+                distances.append(float(sum(abs(float(p) - float(t)) for p, t in pairs)))
             continue
         distances.append(oracle_vector_l1(predicted, observed))
     return {
@@ -394,6 +401,8 @@ def _truth_vector(
             value = getattr(tree, "root_label", None)
             if value is None:
                 value = getattr(tree, "document_score", None)
+            if value is None and isinstance(meta.get("target_vector"), Mapping):
+                value = meta.get("target_vector")
         return _named_vector(
             value, target_names, source="joint oracle target", allow_missing=partial_truth
         )
@@ -414,7 +423,13 @@ def _per_dimension_metrics(
 ) -> dict[str, dict[str, float | None]]:
     if target_names:
         pred_vectors = [
-            _named_vector(pred, target_names, source="model prediction") for pred in predictions
+            _named_vector(
+                pred,
+                target_names,
+                source="model prediction",
+                allow_missing=partial_truth,
+            )
+            for pred in predictions
         ]
     else:
         pred_vectors = [_as_float_vector(pred) for pred in predictions]

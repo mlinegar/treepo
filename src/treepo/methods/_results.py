@@ -82,6 +82,11 @@ def write_results_json(
         "model_artifact_contract": dict(summary.get("model_artifact_contract") or {}),
         "g_contract": dict(summary.get("g_contract") or {}),
     }
+    if artifacts.get("call_audit_records") or artifacts.get("tree_traces"):
+        payload["audit_rows"] = {
+            "files": [str(p) for p in (artifacts.get("call_audit_records") or [])],
+            "tree_trace_files": [str(p) for p in (artifacts.get("tree_traces") or [])],
+        }
     if joint_schema is not None:
         payload.update(joint_schema)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -221,6 +226,16 @@ def _cost_block(
     n_prediction_rows = len((getattr(last, "extra", None) or {}).get("prediction_rows") or [])
 
     resummary_count = _resummary_ops(artifacts)
+    marginal_inference: dict[str, Any] = {
+        "n_eval_predictions": n_prediction_rows,
+    }
+    llm_telemetry = artifacts.get("llm_telemetry")
+    if isinstance(llm_telemetry, Mapping) and llm_telemetry:
+        marginal_inference["llm_telemetry"] = dict(llm_telemetry)
+        if llm_telemetry.get("overflow_count") is not None:
+            marginal_inference["overflow_count"] = int(llm_telemetry["overflow_count"])
+        if llm_telemetry.get("truncated_count") is not None:
+            marginal_inference["truncated_count"] = int(llm_telemetry["truncated_count"])
     return {
         # Three separate components; blending them into one number is banned.
         "label_cost": {
@@ -246,9 +261,7 @@ def _cost_block(
             "n_train_trees": node_supervision.get("n_trees"),
             "n_iterations": summary.get("n_iterations"),
         },
-        "marginal_inference": {
-            "n_eval_predictions": n_prediction_rows,
-        },
+        "marginal_inference": marginal_inference,
         # Recorded even when zero: an empty C2 stratum is a property of the
         # cell (no resummary op exists), not a pass.
         "resummary_ops": {
@@ -272,11 +285,36 @@ def _node_supervision(artifacts: Mapping[str, Any]) -> dict[str, Any]:
         block = latest.get("node_supervision")
         if isinstance(block, Mapping):
             return dict(block)
+
+    # DSPy provenance fallback: read leaf/merge/recompression training row counts
+    # and group count directly from compiled DSPy f/g artifacts.
+    g_art = artifacts.get("g") if isinstance(artifacts.get("g"), Mapping) else {}
+    f_art = artifacts.get("f") if isinstance(artifacts.get("f"), Mapping) else {}
+    has_dspy_counts = any(
+        key in g_art
+        for key in (
+            "leaf_domain_training_row_count",
+            "merge_domain_training_row_count",
+            "recompression_training_row_count",
+        )
+    )
+    split_block = g_art.get("split") if isinstance(g_art.get("split"), Mapping) else None
+    if split_block is None and isinstance(f_art.get("split"), Mapping):
+        split_block = f_art.get("split")
+    if has_dspy_counts or split_block is not None:
+        out: dict[str, Any] = {
+            "n_leaf_rows": int(g_art.get("leaf_domain_training_row_count") or 0),
+            "n_merge_rows": int(g_art.get("merge_domain_training_row_count") or 0),
+            "n_recompression_rows": int(g_art.get("recompression_training_row_count") or 0),
+        }
+        if isinstance(split_block, Mapping) and split_block.get("train_group_count") is not None:
+            out["n_trees"] = int(split_block["train_group_count"])
+        return out
     return {}
 
 
 def _resummary_ops(artifacts: Mapping[str, Any]) -> int:
-    for holder_key in ("statistic", "g", "f"):
+    for holder_key in ("llm_telemetry", "statistic", "g", "f"):
         holder = artifacts.get(holder_key)
         if isinstance(holder, Mapping) and holder.get("resummary_ops") is not None:
             try:

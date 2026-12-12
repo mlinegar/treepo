@@ -12,6 +12,7 @@ except PackageNotFoundError:  # pragma: no cover
 _LAZY_EXPORTS = {
     "align_model_artifacts": ("treepo.methods.artifact_alignment", "align_model_artifacts"),
     "fit": ("treepo.learning", "fit"),
+    "predict": ("treepo.learning", "predict"),
     "OracleTargetSpec": ("treepo.forest", "OracleTargetSpec"),
     "l1_oracle_metric_schema": ("treepo.forest", "l1_oracle_metric_schema"),
     "G_MODE_FIXED": ("treepo.methods.contracts", "G_MODE_FIXED"),
@@ -65,6 +66,7 @@ __all__ = [
     "fit",
     "l1_oracle_metric_schema",
     "oracle_vector_l1",
+    "predict",
     "state_from_value",
     "state_to_dict",
     "write_tree_visualization_html",

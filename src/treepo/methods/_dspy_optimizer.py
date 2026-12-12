@@ -11,12 +11,15 @@ import hashlib
 import inspect
 import json
 import math
+import threading
+import time
 import warnings
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from treepo.forest import oracle_vector_l1
+from treepo.llm.json_records import TokenUsage
 from treepo.methods._dspy_records import (
     BinaryTopology,
     binary_topology,
@@ -26,7 +29,15 @@ from treepo.methods._dspy_records import (
     merge_prompt,
     split_examples,
 )
-from treepo.state import state_to_dict
+from treepo.methods._llm_tree import (
+    CallExecutionOutcome,
+    NodeCallTrace,
+    execute_llm_trees,
+    extract_section,
+    is_meta_refusal,
+    is_no_mention,
+    tree_config_digest,
+)
 from treepo.tree import TreeRecord
 
 
@@ -43,9 +54,12 @@ class DSPyOptimizerMixin:
         program_saver: Any = None,
         dspy_module: Any = None,
         token_count_fn: Any = None,
+        g_metric: Any = None,
     ) -> None:
         if token_count_fn is not None and not callable(token_count_fn):
             raise TypeError("DSPy token_count_fn must be callable")
+        if g_metric is not None and not callable(g_metric):
+            raise TypeError("DSPy g_metric must be callable")
         self._dspy_f_program = f_program
         self._dspy_g_program = g_program
         self._dspy_compiler = compiler
@@ -53,8 +67,44 @@ class DSPyOptimizerMixin:
         self._dspy_program_saver = program_saver
         self._dspy_module = dspy_module
         self._dspy_token_count_fn = token_count_fn
+        self._dspy_g_metric = g_metric
         self._dspy_program_cache: dict[str, Any] = {}
         self._dspy_default_program_ids: set[int] = set()
+        self._dspy_lm_lock = threading.Lock()
+        self._dspy_cached_lm: Any = None
+        self._dspy_cached_lm_key: str | None = None
+
+    def _dspy_lm_configured(self) -> bool:
+        lm_config = dict(self.dspy_config.lm_config or {})
+        return bool(
+            lm_config.get("lm") is not None
+            or lm_config.get("current_lm") is not None
+            or lm_config.get("use_current_dspy_lm") is True
+            or str(lm_config.get("model") or "").strip()
+        )
+
+    def _dspy_lm_context(self, *programs: Any) -> Any:
+        """Enter thread-safe ``dspy.context(lm=...)`` when running native DSPy modules."""
+
+        needs_dspy = self._dspy_module is not None or any(
+            p is not None and (type(p).__module__ or "").startswith("dspy")
+            for p in programs
+        )
+        if not needs_dspy:
+            lm_config = dict(self.dspy_config.lm_config or {})
+            needs_dspy = bool(
+                lm_config.get("lm") is not None or lm_config.get("current_lm") is not None
+            )
+        if not needs_dspy:
+            return nullcontext()
+        try:
+            dspy_mod = self._require_dspy()
+        except ImportError:
+            return nullcontext()
+        lm = self._dspy_lm(dspy_mod)
+        if lm is not None and hasattr(dspy_mod, "context"):
+            return dspy_mod.context(lm=lm)
+        return nullcontext()
 
     def _train_dspy_f(
         self,
@@ -133,6 +183,13 @@ class DSPyOptimizerMixin:
                 "f_current_g_generation_executed": bool(train_source_counts["current_g_generated"]),
             }
         )
+        if self._objective is not None:
+            artifact["objective_executed"] = True
+            artifact["objective"] = (
+                self._objective.to_dict()
+                if hasattr(self._objective, "to_dict")
+                else dict(self._objective)
+            )
         self._last_f = artifact
         return artifact
 
@@ -158,16 +215,17 @@ class DSPyOptimizerMixin:
                 create=False,
             )
             if current_g_program is not None:
-                for trace_index, trace in enumerate(traces):
-                    record = TreeRecord.from_value(trace)
-                    if not record.nodes:
-                        continue
-                    topology = binary_topology(record)
-                    generated_states_by_trace[trace_index] = self._dspy_tree_states(
-                        current_g_program,
-                        record,
-                        topology=topology,
-                    )
+                with self._dspy_lm_context(current_g_program):
+                    for trace_index, trace in enumerate(traces):
+                        record = TreeRecord.from_value(trace)
+                        if not record.nodes:
+                            continue
+                        topology = binary_topology(record)
+                        generated_states_by_trace[trace_index] = self._dspy_tree_states(
+                            current_g_program,
+                            record,
+                            topology=topology,
+                        )
         applied_scheduled_rate = scheduled_rate if current_g_program is not None else 0.0
         rows = self._dspy_g_examples(
             traces,
@@ -187,7 +245,13 @@ class DSPyOptimizerMixin:
             fallback=self._dspy_f_program,
             create=False,
         )
-        if f_program is None:
+        if f_program is None and self._dspy_g_metric is None:
+            if self._dspy_lm_configured() or self._dspy_module is not None:
+                f_program = self._dspy_new_program("f")
+                self._dspy_f_program = f_program
+            elif self.predict_fn is not None:
+                f_program = self._wrap_predict_fn_as_f_program()
+        if f_program is None and self._dspy_g_metric is None:
             raise ValueError("DSPy train_g requires the current compiled f program as its judge")
         g_program = current_g_program
         if g_program is None:
@@ -198,23 +262,52 @@ class DSPyOptimizerMixin:
                 create=True,
             )
 
-        def metric(gold: Any, pred: Any, *args: Any, **kwargs: Any) -> float:
-            del args, kwargs
-            candidate_state = _prediction_state(pred)
-            if not candidate_state.strip():
-                return 0.0
-            try:
-                prediction = self._dspy_apply_f(f_program, candidate_state)
-                target = self._dspy_decode_target(getattr(gold, "target_json", None))
-                distance = oracle_vector_l1(
-                    prediction,
-                    target,
-                    target_names=self._dspy_target_names(),
-                )
-            except (TypeError, ValueError):
-                return 0.0
-            weight = _finite_positive(getattr(gold, "effective_weight", 1.0), default=1.0)
-            return self._dspy_weighted_reward(distance=distance, weight=weight)
+        if self._dspy_g_metric is not None:
+            custom_g_metric = self._dspy_g_metric
+
+            def metric(gold: Any, pred: Any, *args: Any, **kwargs: Any) -> Any:
+                with self._dspy_lm_context(f_program):
+                    try:
+                        params = inspect.signature(custom_g_metric).parameters
+                    except (TypeError, ValueError):
+                        return custom_g_metric(gold, pred, *args, **kwargs)
+                    extra_names = {"f_program", "family", "target", "candidate_state"}
+                    if any(name in params for name in extra_names):
+                        candidate_state = _prediction_state(pred)
+                        try:
+                            decoded_target = self._dspy_decode_target(
+                                getattr(gold, "target_json", None)
+                            )
+                        except (TypeError, ValueError):
+                            decoded_target = None
+                        available = {
+                            "gold": gold,
+                            "pred": pred,
+                            "f_program": f_program,
+                            "family": self,
+                            "target": decoded_target,
+                            "candidate_state": candidate_state,
+                            **kwargs,
+                        }
+                        if args:
+                            available.setdefault("trace", args[0])
+                        return _invoke_supported(custom_g_metric, available)
+                    return custom_g_metric(gold, pred, *args, **kwargs)
+        else:
+
+            def metric(gold: Any, pred: Any, *args: Any, **kwargs: Any) -> float:
+                del args, kwargs
+                candidate_state = _prediction_state(pred)
+                if not candidate_state.strip():
+                    return 0.0
+                try:
+                    prediction = self._dspy_apply_f(f_program, candidate_state)
+                    target = self._dspy_decode_target(getattr(gold, "target_json", None))
+                    distance = self._dspy_target_distance(prediction, target)
+                except (TypeError, ValueError):
+                    return 0.0
+                weight = _finite_positive(getattr(gold, "effective_weight", 1.0), default=1.0)
+                return self._dspy_weighted_reward(distance=distance, weight=weight)
 
         compiled = self._dspy_compile(
             kind="g",
@@ -312,12 +405,32 @@ class DSPyOptimizerMixin:
                 "universal_c3_established": False,
             }
         )
+        if self._objective is not None:
+            artifact["objective_executed"] = True
+            artifact["objective"] = (
+                self._objective.to_dict()
+                if hasattr(self._objective, "to_dict")
+                else dict(self._objective)
+            )
         self._last_g = artifact
         return GTrainOutcome(
             artifact=artifact,
             update_performed=True,
             reason="dspy_optimizer_compile_saved_nonempty_trainset",
         )
+
+    def _wrap_predict_fn_as_f_program(self) -> Any:
+        def _predict_f_state(*, state: str, tree: Any = None) -> Any:
+            from treepo.methods.llm import _TextOnlyTree
+
+            proxy = _TextOnlyTree(
+                state,
+                metadata=getattr(tree, "metadata", None) if tree is not None else None,
+            )
+            prompt = self.render_prompt(proxy)
+            return self._call_predict_fn(prompt=prompt, tree=proxy)
+
+        return _predict_f_state
 
     def _score_roots_with_dspy(
         self,
@@ -332,29 +445,242 @@ class DSPyOptimizerMixin:
             fallback=self._dspy_f_program,
             create=False,
         )
-        if f_program is None:
-            return None
         g_program = self._dspy_resolve_program(
             g,
             kind="g",
             fallback=self._dspy_g_program,
             create=False,
         )
-        out: list[Any | None] = []
-        for trace in trees:
-            state = (
-                self._dspy_reduce_tree(g_program, trace)
-                if g_program is not None
-                else _trace_text(trace)
-            )
-            if not state.strip():
-                out.append(None)
-                continue
+        if f_program is None:
+            if g_program is not None and self.predict_fn is not None:
+                f_program = self._wrap_predict_fn_as_f_program()
+            else:
+                return None
+
+        tree_list = list(trees or ())
+        if not tree_list:
+            self._record_eval_traces([], [])
+            return []
+
+        sentinel = self._resolve_sentinel(g)
+        recomp_rounds = self._resolve_recompression_rounds(g)
+        policy = self._resolve_role_prompt_policy(g)
+        section_headers = tuple(policy.section_headers or self.config.section_headers or ())
+        refusal_pattern = self.config.meta_refusal_pattern
+        enable_refusal = bool(self.config.enable_meta_refusal_guard)
+        cfg_digest = tree_config_digest(
+            {
+                "family": self.name,
+                "model": self.config.model,
+                "f_sha": f.get("program_sha256") if isinstance(f, Mapping) else None,
+                "g_sha": g.get("program_sha256") if isinstance(g, Mapping) else None,
+                "recompression_rounds": recomp_rounds,
+                "sentinel": sentinel,
+                "target_names": list(self._dspy_target_names()),
+                "f_readout_mode": self.config.f_readout_mode,
+            }
+        )
+
+        def _run_g_prompt(prompt: str, *, label: str) -> CallExecutionOutcome:
+            self._dspy_assert_input_budget(label=label, fields={"prompt": prompt})
+            started = time.perf_counter()
             try:
-                out.append(self._dspy_apply_f(f_program, state))
-            except (TypeError, ValueError):
-                out.append(None)
-        return out
+                with self._dspy_lm_context(g_program):
+                    raw = _invoke_program(g_program, prompt=prompt)
+                state = _prediction_state(raw)
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                if not state:
+                    return CallExecutionOutcome(
+                        text="",
+                        usage=TokenUsage(),
+                        latency_ms=latency_ms,
+                        status="g_error",
+                        error=f"empty_g_state:{label}",
+                    )
+                refused = enable_refusal and is_meta_refusal(state, refusal_pattern)
+                return CallExecutionOutcome(
+                    text=state,
+                    usage=TokenUsage(),
+                    latency_ms=latency_ms,
+                    meta_refusal_detected=refused,
+                    status="meta_refusal" if refused else "ok",
+                    error="meta_refusal_detected" if refused else None,
+                )
+            except (TypeError, ValueError) as exc:
+                return CallExecutionOutcome(
+                    text="",
+                    usage=TokenUsage(),
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    status="g_error",
+                    error=str(exc),
+                )
+
+        def leaf_fn(_idx: int, node: Any, trace: Any) -> CallExecutionOutcome:
+            if g_program is None:
+                text = str(node.text or "") or _trace_text(trace)
+                return CallExecutionOutcome(text=text, bypass="identity")
+            text = str(node.text or "") if node.text else _trace_text(trace)
+            return _run_g_prompt(leaf_prompt(text), label=f"g program input for node {node.node_id}")
+
+        def merge_fn(_idx: int, node: Any, left: str, right: str, _trace: Any) -> CallExecutionOutcome:
+            if g_program is None:
+                parts = [p for p in (left, right) if str(p or "").strip()]
+                return CallExecutionOutcome(text="\n".join(parts), bypass="identity_concat")
+            if not left.strip() or not right.strip():
+                return CallExecutionOutcome(
+                    text="",
+                    status="g_error",
+                    error=f"missing_child_state_for_merge:{node.node_id}",
+                )
+            return _run_g_prompt(
+                merge_prompt(left, right),
+                label=f"g program input for node {node.node_id}",
+            )
+
+        def recompress_fn(
+            _idx: int,
+            node: Any,
+            summary: str,
+            _round_idx: int,
+            _trace: Any,
+        ) -> CallExecutionOutcome:
+            if g_program is None:
+                return CallExecutionOutcome(text=summary, bypass="identity")
+            if not summary.strip():
+                return CallExecutionOutcome(
+                    text="",
+                    status="g_error",
+                    error=f"empty_state_for_recompression:{node.node_id}",
+                )
+            return _run_g_prompt(
+                merge_prompt(summary, None),
+                label=f"g program input for node {node.node_id}",
+            )
+
+        def readout_fn(
+            _idx: int,
+            trace: Any,
+            root_state: str,
+            nodes: Sequence[NodeCallTrace],
+        ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+            if g_program is None:
+                effective_state = _trace_text(trace) or root_state
+            else:
+                effective_state = root_state
+            if any(n.status == "g_error" for n in nodes) or not effective_state.strip():
+                err = next((n.error for n in nodes if n.error), "empty_root_state")
+                return None, [], "g_error", err
+            names = self._dspy_target_names()
+            if names and self.config.f_readout_mode == "per_target_section":
+                return self._score_dspy_per_target_sections(
+                    f_program,
+                    effective_state,
+                    trace=trace,
+                    policy=policy,
+                    sentinel=sentinel,
+                )
+            started = time.perf_counter()
+            try:
+                pred = self._dspy_apply_f(f_program, effective_state, tree=trace)
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                return (
+                    pred,
+                    [
+                        {
+                            "target": "joint" if names else "scalar",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "latency_ms": latency_ms,
+                        }
+                    ],
+                    "ok",
+                    None,
+                )
+            except (TypeError, ValueError) as exc:
+                return (
+                    None,
+                    [
+                        {
+                            "target": "joint" if names else "scalar",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "latency_ms": (time.perf_counter() - started) * 1000.0,
+                            "error": str(exc),
+                        }
+                    ],
+                    "parse_error",
+                    str(exc),
+                )
+
+        traces = execute_llm_trees(
+            tree_list,
+            leaf_fn=leaf_fn,
+            merge_fn=merge_fn,
+            recompress_fn=recompress_fn if (recomp_rounds > 0 or g_program is not None) else None,
+            readout_fn=readout_fn,
+            max_concurrency=int(self.config.max_concurrency),
+            max_in_flight_docs=int(self.config.max_in_flight_docs),
+            recompression_rounds=recomp_rounds,
+            no_mention_sentinel=sentinel if g_program is not None else None,
+            section_headers=section_headers,
+            token_count_fn=self._dspy_token_count_fn,
+            trace_checkpoint_path=self.config.trace_checkpoint_path,
+            config_digest=cfg_digest,
+        )
+        self._record_eval_traces(traces, tree_list)
+        return [trace.prediction for trace in traces]
+
+    def _score_dspy_per_target_sections(
+        self,
+        f_program: Any,
+        root_state: str,
+        *,
+        trace: Any,
+        policy: Any,
+        sentinel: str | None,
+    ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+        names = self._dspy_target_names()
+        all_headers = tuple(
+            policy.section_headers
+            or self.config.section_headers
+            or tuple(self.config.section_target_map.get(n, n.upper()) for n in names)
+        )
+        section_map = dict(policy.section_target_map or self.config.section_target_map or {})
+        out: dict[str, float | None] = {}
+        call_records: list[dict[str, Any]] = []
+        for target_name in names:
+            header = section_map.get(target_name, target_name.upper())
+            section_text = extract_section(root_state, header, all_headers) or str(
+                sentinel or root_state
+            )
+            if sentinel and is_no_mention(section_text, sentinel) and self.dspy_config.root_target_partial:
+                out[target_name] = None
+                call_records.append(
+                    {"target": target_name, "section_header": header, "bypass": "section_no_mention"}
+                )
+                continue
+            started = time.perf_counter()
+            with self._dspy_lm_context(f_program):
+                raw = _invoke_program(f_program, state=section_text, target_name=target_name)
+            val = self._parse_scalar_prediction(raw)
+            if val is None and isinstance(raw, Mapping) and target_name in raw:
+                val = self._vector_number(raw[target_name])
+            out[target_name] = val
+            call_records.append(
+                {
+                    "target": target_name,
+                    "section_header": header,
+                    "latency_ms": (time.perf_counter() - started) * 1000.0,
+                }
+            )
+        if self.dspy_config.root_target_partial:
+            valid = any(v is not None for v in out.values())
+            return (out if valid else None), call_records, ("ok" if valid else "abstain"), None
+        if any(v is None for v in out.values()):
+            return None, call_records, "parse_error", "missing_target_coordinate"
+        return {k: float(v) for k, v in out.items() if v is not None}, call_records, "ok", None
 
     def _validate_dspy_artifact(self, *, kind: str, artifact: Any) -> bool:
         if not isinstance(artifact, Mapping) or not artifact.get("program_path"):
@@ -385,7 +711,7 @@ class DSPyOptimizerMixin:
         records = g_training_records(
             traces,
             config=self.dspy_config,
-            parse_target=self._parse_prediction,
+            parse_target=self._parse_target,
             generated_states_by_trace=generated_states_by_trace,
             scheduled_sampling_rate=scheduled_sampling_rate,
             scheduled_sampling_seed=int(self.dspy_config.split_seed),
@@ -512,27 +838,65 @@ class DSPyOptimizerMixin:
             ),
         }
 
+    def _dspy_target_distance(self, prediction: Any, target: Any) -> float:
+        names = self._dspy_target_names()
+        allow_partial = bool(
+            getattr(self.dspy_config, "root_target_partial", False)
+            or getattr(self.dspy_config, "node_target_partial", False)
+        )
+        if (
+            allow_partial
+            and names
+            and isinstance(target, Mapping)
+            and any(target.get(name) is None for name in names)
+        ):
+            if not isinstance(prediction, Mapping):
+                raise ValueError("named-vector prediction must be a mapping")
+            observed = [name for name in names if target.get(name) is not None]
+            if not observed:
+                raise ValueError("target has no observed coordinates")
+            total = 0.0
+            for name in observed:
+                pred_val = prediction.get(name)
+                if pred_val is None:
+                    raise ValueError(f"prediction missing observed target coordinate {name!r}")
+                total += abs(float(pred_val) - float(target[name]))
+            return float(total)
+        return oracle_vector_l1(
+            prediction,
+            target,
+            target_names=names,
+        )
+
     def _dspy_f_metric(self, gold: Any, pred: Any, *args: Any, **kwargs: Any) -> float:
         del args, kwargs
         try:
             prediction = self._parse_prediction(pred)
             target = self._dspy_decode_target(getattr(gold, "target_json", None))
-            distance = oracle_vector_l1(
-                prediction,
-                target,
-                target_names=self._dspy_target_names(),
-            )
+            distance = self._dspy_target_distance(prediction, target)
         except (TypeError, ValueError):
             return 0.0
         weight = _finite_positive(getattr(gold, "effective_weight", 1.0), default=1.0)
         return self._dspy_weighted_reward(distance=distance, weight=weight)
 
-    def _dspy_apply_f(self, program: Any, state: str) -> Any:
+    def _dspy_apply_f(self, program: Any, state: str, *, tree: Any = None) -> Any:
         self._dspy_assert_input_budget(
             label="f program input",
             fields={"state": state},
         )
-        raw = _invoke_program(program, state=state)
+        call_values: dict[str, Any] = {"state": state}
+        if _accepts_explicit_param(program, "prompt"):
+            from treepo.methods.llm import _TextOnlyTree
+
+            proxy = _TextOnlyTree(
+                state,
+                metadata=getattr(tree, "metadata", None) if tree is not None else None,
+            )
+            call_values["prompt"] = self.render_prompt(proxy)
+        if tree is not None and _accepts_explicit_param(program, "tree"):
+            call_values["tree"] = tree
+        with self._dspy_lm_context(program):
+            raw = _invoke_program(program, **call_values)
         prediction = self._parse_prediction(raw)
         if prediction is None:
             raise ValueError("current DSPy f program returned no valid prediction")
@@ -559,13 +923,15 @@ class DSPyOptimizerMixin:
                 label=f"g program input for node {node_id}",
                 fields={"prompt": prompt},
             )
-            state = _prediction_state(_invoke_program(g_program, prompt=prompt))
+            with self._dspy_lm_context(g_program):
+                state = _prediction_state(_invoke_program(g_program, prompt=prompt))
             if not state:
                 raise ValueError(f"DSPy g returned an empty state for node {node_id!r}")
             cache[node_id] = state
             return state
 
-        reduce_node(topology.root)
+        with self._dspy_lm_context(g_program):
+            reduce_node(topology.root)
         return cache
 
     def _dspy_reduce_tree(self, g_program: Any, trace: Any) -> str:
@@ -576,71 +942,17 @@ class DSPyOptimizerMixin:
                 label="g program input for node-less trace",
                 fields={"prompt": prompt},
             )
-            return _prediction_state(_invoke_program(g_program, prompt=prompt))
+            with self._dspy_lm_context(g_program):
+                return _prediction_state(_invoke_program(g_program, prompt=prompt))
         topology = binary_topology(record)
         states = self._dspy_tree_states(g_program, record, topology=topology)
         return states[str(topology.root.node_id)]
 
-    def _dspy_trace_target(self, trace: Any) -> Any | None:
-        metadata = _metadata(trace)
-        candidates: list[Any] = []
-        for key in (
-            self.dspy_config.target_vector_key,
-            self.dspy_config.target_key,
-            "oracle_target",
-            "target_vector",
-            "topic_proportions",
-            "teacher_score_native",
-            "expert_score",
-        ):
-            if key:
-                candidates.append(metadata.get(str(key)))
-                candidates.append(getattr(trace, str(key), None))
-        candidates.extend(
-            [
-                getattr(trace, "root_label", None),
-                getattr(trace, "document_score", None),
-            ]
-        )
-        record = TreeRecord.from_value(trace)
-        root = record.root()
-        if root is not None:
-            candidates.extend([self._dspy_node_target(root), root.label])
-        return self._dspy_first_target(candidates)
-
-    def _dspy_node_target(self, node: Any) -> Any | None:
-        metadata = _metadata(node)
-        candidates: list[Any] = []
-        for key in (
-            self.dspy_config.node_target_key,
-            self.dspy_config.target_vector_key,
-            "oracle_target",
-            "target_vector",
-            "topic_proportions",
-            "score",
-            "oracle_score",
-            "teacher_score_native",
-        ):
-            if key:
-                candidates.append(metadata.get(str(key)))
-                candidates.append(getattr(node, str(key), None))
-        candidates.extend([getattr(node, "label", None), getattr(node, "state", None)])
-        return self._dspy_first_target(candidates)
-
-    def _dspy_first_target(self, candidates: Sequence[Any]) -> Any | None:
-        for candidate in candidates:
-            if candidate is None:
-                continue
-            parsed = self._parse_prediction(candidate)
-            if parsed is not None:
-                return parsed
-        return None
-
     def _dspy_decode_target(self, value: Any) -> Any:
         if not isinstance(value, (str, bytes)):
-            parsed = self._parse_prediction(value)
+            parsed = self._parse_target(value)
         else:
-            parsed = self._parse_prediction(value.decode() if isinstance(value, bytes) else value)
+            parsed = self._parse_target(value.decode() if isinstance(value, bytes) else value)
         if parsed is None:
             raise ValueError("DSPy optimizer example has an invalid target_json")
         return parsed
@@ -680,7 +992,7 @@ class DSPyOptimizerMixin:
         records = f_training_records(
             traces,
             config=self.dspy_config,
-            parse_target=self._parse_prediction,
+            parse_target=self._parse_target,
             reduce_states=reducer,
             allow_identity_g_input=allow_identity_g_input,
         )
@@ -794,16 +1106,63 @@ class DSPyOptimizerMixin:
         if not model or not hasattr(dspy, "LM"):
             return None
         default_max_tokens = self.dspy_config.max_completion_tokens or 4096
-        kwargs = {
-            "model": model,
-            "api_base": lm_config.get("api_base") or lm_config.get("base_url"),
-            "api_key": lm_config.get("api_key"),
+        extra_body: dict[str, Any] = {}
+        if isinstance(self.config.default_extra_body, Mapping):
+            extra_body.update(dict(self.config.default_extra_body))
+        if isinstance(lm_config.get("default_extra_body"), Mapping):
+            extra_body.update(dict(lm_config["default_extra_body"]))
+        if isinstance(lm_config.get("extra_body"), Mapping):
+            extra_body.update(dict(lm_config["extra_body"]))
+        timeout_val = lm_config.get("timeout", lm_config.get("timeout_seconds"))
+        api_base = lm_config.get("api_base") or lm_config.get("base_url")
+        api_key = lm_config.get("api_key")
+        if api_base and not api_key:
+            api_key = "EMPTY"
+        resolved_model = model
+        if api_base and not resolved_model.startswith(
+            (
+                "openai/",
+                "hosted_vllm/",
+                "anthropic/",
+                "gemini/",
+                "vertex_ai/",
+                "azure/",
+                "bedrock/",
+                "ollama/",
+                "openrouter/",
+                "together_ai/",
+                "groq/",
+                "mistral/",
+                "deepseek/",
+                "cohere/",
+                "fireworks_ai/",
+                "huggingface/",
+                "sagemaker/",
+            )
+        ):
+            resolved_model = f"openai/{resolved_model}"
+        kwargs: dict[str, Any] = {
+            "model": resolved_model,
+            "api_base": api_base,
+            "api_key": api_key,
             "temperature": lm_config.get("temperature", 0.0),
             "max_tokens": lm_config.get("max_tokens", default_max_tokens),
+            "top_p": lm_config.get("top_p"),
+            "seed": lm_config.get("seed"),
+            "cache": lm_config.get("cache"),
+            "timeout": timeout_val,
+            "num_retries": lm_config.get("num_retries"),
+            "extra_body": extra_body if extra_body else None,
         }
-        return _invoke_supported(
-            dspy.LM, {key: value for key, value in kwargs.items() if value is not None}
-        )
+        filtered = {key: value for key, value in kwargs.items() if value is not None}
+        cache_key = json.dumps(filtered, sort_keys=True, default=str)
+        with self._dspy_lm_lock:
+            if self._dspy_cached_lm is not None and self._dspy_cached_lm_key == cache_key:
+                return self._dspy_cached_lm
+            lm = _invoke_supported(dspy.LM, filtered)
+            self._dspy_cached_lm = lm
+            self._dspy_cached_lm_key = cache_key
+            return lm
 
     def _dspy_resolve_program(
         self,
@@ -1320,8 +1679,20 @@ def _prediction_state(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _target_json(value: Any) -> str:
-    return json.dumps(state_to_dict(value), separators=(",", ":"), sort_keys=True)
+def _accepts_explicit_param(program: Any, name: str) -> bool:
+    fn = program if callable(program) else (
+        getattr(program, "forward", None) or getattr(program, "predict", None)
+    )
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params and params[name].kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 def _metadata(value: Any) -> dict[str, Any]:
@@ -1344,151 +1715,6 @@ def _trace_text(trace: Any) -> str:
     if value:
         return str(value)
     return str(_metadata(trace).get("text") or "")
-
-
-def _has_explicit_trace_g_reference(
-    trace: Any,
-    metadata: Mapping[str, Any],
-) -> bool:
-    if any(
-        metadata.get(key) is not None and str(metadata.get(key)).strip()
-        for key in (
-            "reference_state",
-            "summary",
-            "teacher_summary",
-            "target_summary",
-            "completion",
-            "response",
-        )
-    ):
-        return True
-    state = getattr(trace, "state", None)
-    if isinstance(state, str) and state.strip():
-        return True
-    return str(metadata.get("preference_target") or "").lower() == "g"
-
-
-def _has_explicit_node_g_reference(node: Any) -> bool:
-    metadata = _metadata(node)
-    if any(
-        metadata.get(key) is not None and str(metadata.get(key)).strip()
-        for key in (
-            "summary",
-            "teacher_summary",
-            "target_summary",
-            "reference_summary",
-            "completion",
-            "response",
-        )
-    ):
-        return True
-    state = getattr(node, "state", None)
-    return isinstance(state, str) and bool(state.strip())
-
-
-def _trace_g_reference(
-    trace: Any,
-    metadata: Mapping[str, Any],
-    *,
-    allow_identity: bool,
-) -> str:
-    for key in (
-        "reference_state",
-        "summary",
-        "teacher_summary",
-        "target_summary",
-        "completion",
-        "response",
-    ):
-        value = metadata.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    state = getattr(trace, "state", None)
-    if isinstance(state, str) and state.strip():
-        return state.strip()
-    if str(metadata.get("preference_target") or "").lower() == "g" or allow_identity:
-        return _trace_text(trace).strip()
-    return ""
-
-
-def _reference_state(node: Any, *, fallback: str, allow_fallback: bool) -> str:
-    metadata = _metadata(node)
-    for key in (
-        "summary",
-        "teacher_summary",
-        "target_summary",
-        "reference_summary",
-        "completion",
-        "response",
-    ):
-        value = metadata.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    state = getattr(node, "state", None)
-    if isinstance(state, str) and state.strip():
-        return state.strip()
-    if not allow_fallback:
-        return ""
-    text = str(getattr(node, "text", "") or "").strip()
-    return text or str(fallback or "").strip()
-
-
-def _node_children(
-    record: TreeRecord, node: Any, children_by_parent: Mapping[str, Sequence[Any]]
-) -> list[Any]:
-    children: list[Any] = []
-    for child_id in (getattr(node, "left_child_id", None), getattr(node, "right_child_id", None)):
-        child = record.get_node(child_id) if child_id is not None else None
-        if child is not None and all(
-            str(existing.node_id) != str(child.node_id) for existing in children
-        ):
-            children.append(child)
-    for child in children_by_parent.get(str(node.node_id), ()):
-        if all(str(existing.node_id) != str(child.node_id) for existing in children):
-            children.append(child)
-    return sorted(
-        children,
-        key=lambda child: (
-            -1 if child.position is None else int(child.position),
-            str(child.node_id),
-        ),
-    )
-
-
-def _leaf_prompt(text: str) -> str:
-    return (
-        "[TREEPO_G_CALL=leaf]\n"
-        "Apply the shared C-Tree state operator g to this leaf. Return only the state.\n"
-        f"LEAF_TEXT:\n{text}"
-    )
-
-
-def _merge_prompt(left: str, right: str) -> str:
-    return (
-        "[TREEPO_G_CALL=merge]\n"
-        "Apply the same shared C-Tree state operator g to these two child states. "
-        "Return only the merged state.\n"
-        f"LEFT_STATE:\n{left}\n\nRIGHT_STATE:\n{right}"
-    )
-
-
-def _split_name(metadata: Mapping[str, Any]) -> str:
-    value = metadata.get("split", metadata.get("source_split", ""))
-    return str(value or "").strip().lower()
-
-
-def _row_id(trace: Any, *, index: int, role: str) -> str:
-    metadata = _metadata(trace)
-    value = (
-        metadata.get("preference_unit_id")
-        or metadata.get("row_id")
-        or metadata.get("tree_id")
-        or metadata.get("doc_id")
-        or getattr(trace, "tree_id", None)
-        or getattr(trace, "doc_id", None)
-        or index
-    )
-    return f"{value}:{role}:{index}"
 
 
 def _path_sha256(path: Path) -> str:
@@ -1517,14 +1743,6 @@ def _qualified_class_name(value: Any) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
-def _row_digest(rows: Sequence[Any]) -> str:
-    payload = json.dumps(
-        [str(getattr(row, "row_id", "")) for row in rows],
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
 def _finite_number(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
@@ -1533,22 +1751,6 @@ def _finite_number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
-
-
-def _nonnegative_weight(value: Any) -> float:
-    number = _finite_number(value)
-    if number is None or number < 0.0:
-        raise ValueError(f"DSPy example weight must be finite and non-negative, got {value!r}")
-    return float(number)
-
-
-def _valid_propensity(value: Any) -> float:
-    if value is None:
-        return 1.0
-    number = _finite_number(value)
-    if number is None or not 0.0 < number <= 1.0:
-        raise ValueError(f"DSPy example propensity must be finite and in (0, 1], got {value!r}")
-    return float(number)
 
 
 def _finite_positive(value: Any, *, default: float) -> float:

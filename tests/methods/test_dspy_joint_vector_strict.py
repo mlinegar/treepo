@@ -106,8 +106,21 @@ def test_named_k1_training_target_requires_exact_singleton_mapping() -> None:
     assert len(rows) == 1
     assert json.loads(rows[0].target_json) == {"target_00": 0.625}
 
-    assert family._dspy_trace_target(bare_scalar) is None
-    assert family._dspy_trace_target(exact_mapping) == {"target_00": 0.625}
+    from treepo.methods._dspy_records import target_from_trace
+
+    assert (
+        target_from_trace(
+            bare_scalar,
+            config=family.dspy_config,
+            parse_target=family._parse_prediction,
+        )
+        is None
+    )
+    assert target_from_trace(
+        exact_mapping,
+        config=family.dspy_config,
+        parse_target=family._parse_prediction,
+    ) == {"target_00": 0.625}
 
 
 def test_named_vectors_have_a_non_scalar_default_output_budget() -> None:

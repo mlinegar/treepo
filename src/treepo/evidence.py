@@ -121,7 +121,7 @@ def _local_law_payload(
         return {
             "present": True,
             "summary": _jsonable(statistic_summary),
-            "by_law_kind": {},
+            "by_law_kind": _jsonable(_mapping(statistic_artifact.get("by_law_kind"))),
             "source": "statistic",
         }
     return {"present": False, "summary": {}, "by_law_kind": {}, "source": "none"}

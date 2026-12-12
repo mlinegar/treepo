@@ -17,10 +17,12 @@ from typing import Any, Mapping, Sequence
 
 from treepo.methods._dspy_optimizer import DSPyOptimizerMixin
 from treepo.methods._family_config import coerce_family_config
+from treepo.methods._llm_tree import fixed_llm_operator_name
 from treepo.methods.llm import (
     PromptedLLMFamily,
     PromptedLLMFamilyConfig,
-    resolve_prompted_predict_fn,
+    _PromptedTextStatistic,
+    resolve_prompted_client_and_predict_fn,
 )
 from treepo.state import state_to_dict
 
@@ -91,6 +93,27 @@ class DSPyFamilyConfig:
     g_target_source: str | None = None
     audit_laws: bool = True
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    # Local-law, partial-target, gold-fraction, and serving options (append-only)
+    recompression_weight: float | None = None
+    gamma_depth: float = 1.0
+    objective_law_active: bool = False
+    root_target_partial: bool = False
+    node_target_partial: bool = False
+    supervised_node_units: tuple[str, ...] | None = None
+    require_g_reference_state: bool = False
+    max_concurrency: int = 1
+    max_in_flight_docs: int = 16
+    recompression_rounds: int = 0
+    no_mention_sentinel: str | None = None
+    meta_refusal_pattern: str | None = None
+    enable_meta_refusal_guard: bool = True
+    max_refusal_retries: int = 2
+    f_readout_mode: str = "joint_json"
+    section_headers: tuple[str, ...] = ()
+    section_target_map: Mapping[str, str] = field(default_factory=dict)
+    role_prompt_policy: Mapping[str, Any] | Any = None
+    trace_checkpoint_path: str | None = None
+    compress_traces: bool = False
 
     def __post_init__(self) -> None:
         names = tuple(str(value).strip() for value in (self.target_names or ()))
@@ -202,9 +225,42 @@ class DSPyFamilyConfig:
             "importance_weight_cap",
             None if cap is None else float(cap),
         )
+        if self.recompression_weight is not None:
+            rec_w = float(self.recompression_weight)
+            if not math.isfinite(rec_w) or rec_w < 0.0:
+                raise ValueError("recompression_weight must be finite and non-negative")
+            object.__setattr__(self, "recompression_weight", rec_w)
+        gamma = float(self.gamma_depth)
+        if not math.isfinite(gamma) or gamma < 0.0 or gamma > 1.0:
+            raise ValueError(f"gamma_depth must be in [0, 1], got {self.gamma_depth!r}")
+        object.__setattr__(self, "gamma_depth", gamma)
+        if self.supervised_node_units is not None:
+            object.__setattr__(
+                self,
+                "supervised_node_units",
+                tuple(str(u) for u in self.supervised_node_units),
+            )
+        if self.section_headers:
+            object.__setattr__(
+                self,
+                "section_headers",
+                tuple(str(h).strip() for h in self.section_headers if str(h).strip()),
+            )
+        readout_mode = str(self.f_readout_mode or "joint_json").strip().lower()
+        if readout_mode not in {"joint_json", "per_target_section"}:
+            raise ValueError(
+                "f_readout_mode must be 'joint_json' or 'per_target_section', "
+                f"got {self.f_readout_mode!r}"
+            )
+        object.__setattr__(self, "f_readout_mode", readout_mode)
 
 
 def _validate_no_truncation_budget(config: DSPyFamilyConfig) -> None:
+    window_names = (
+        "leaf_size_tokens",
+        "lm_context_window_tokens",
+        "prompt_template_overhead_tokens",
+    )
     names = (
         "leaf_size_tokens",
         "lm_context_window_tokens",
@@ -212,9 +268,17 @@ def _validate_no_truncation_budget(config: DSPyFamilyConfig) -> None:
         "prompt_template_overhead_tokens",
     )
     raw = {name: getattr(config, name) for name in names}
-    configured = [name for name, value in raw.items() if value is not None]
-    if not configured:
+    window_configured = [name for name in window_names if raw[name] is not None]
+    if not window_configured:
+        # max_completion_tokens alone acts as the default completion token cap
+        # without requiring the full 4-field no-truncation window contract.
+        if raw["max_completion_tokens"] is not None:
+            completion = int(raw["max_completion_tokens"])
+            if completion <= 0:
+                raise ValueError("max_completion_tokens must be positive")
+            object.__setattr__(config, "max_completion_tokens", completion)
         return
+    configured = [name for name, value in raw.items() if value is not None]
     if len(configured) != len(names):
         missing = [name for name in names if raw[name] is None]
         raise ValueError(f"DSPy no-truncation budget is all-or-none; missing {missing!r}")
@@ -253,21 +317,9 @@ def _validate_no_truncation_budget(config: DSPyFamilyConfig) -> None:
 
 @dataclass(frozen=True)
 class _DSPyPromptedConfig(PromptedLLMFamilyConfig):
-    """Prompt config with the package's named-vector reporting schema."""
+    """Prompt config aligned with DSPyFamilyConfig."""
 
-    target_names: tuple[str, ...] = ()
-    target_oracle_ids: tuple[str, ...] = ()
-    target_dim: int | None = None
-    target_key: str | None = None
-    target_vector_key: str | None = None
-    node_target_key: str | None = None
-    node_target_exclusive: bool = False
-    root_weight: float = 1.0
-    leaf_weight: float = 1.0
-    merge_weight: float = 1.0
-    target_min: float | None = None
-
-    target_max: float | None = None
+    pass
 
 
 class _DSPyTrainingExample:
@@ -305,7 +357,9 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
         program_saver: Any = None,
         dspy_module: Any = None,
         predict_fn: Any = None,
+        chat_client: Any = None,
         token_count_fn: Any = None,
+        g_metric: Any = None,
     ) -> None:
         self.dspy_config = config or DSPyFamilyConfig()
         self.program = program
@@ -317,6 +371,7 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
             program_saver=program_saver,
             dspy_module=dspy_module,
             token_count_fn=token_count_fn,
+            g_metric=g_metric,
         )
         lm = dict(self.dspy_config.lm_config or {})
         target_names = tuple(self.dspy_config.target_names or ())
@@ -331,7 +386,11 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
         max_tokens = int(default_max_tokens if lm.get("max_tokens") is None else lm["max_tokens"])
         if max_tokens <= 0:
             raise ValueError("lm_config.max_tokens must be positive")
-        if budget_completion is not None and max_tokens > int(budget_completion):
+        if (
+            self.dspy_config.lm_context_window_tokens is not None
+            and budget_completion is not None
+            and max_tokens > int(budget_completion)
+        ):
             raise ValueError(
                 "lm_config.max_tokens cannot exceed the configured "
                 "max_completion_tokens no-truncation reservation"
@@ -340,7 +399,7 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
             model=str(lm.get("model", "dspy")),
             api_base=lm.get("api_base"),
             api_key=str(lm.get("api_key", "EMPTY")),
-            timeout_seconds=float(lm.get("timeout_seconds", 120.0) or 120.0),
+            timeout_seconds=float(lm.get("timeout_seconds", lm.get("timeout", 120.0)) or 120.0),
             verify_model=bool(lm.get("verify_model", True)),
             system_prompt=str(self.dspy_config.system_prompt),
             prompt_template=str(self.dspy_config.prompt_template),
@@ -360,13 +419,108 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
             root_weight=float(self.dspy_config.root_weight),
             leaf_weight=float(self.dspy_config.leaf_weight),
             merge_weight=float(self.dspy_config.merge_weight),
+            recompression_weight=self.dspy_config.recompression_weight,
+            gamma_depth=float(self.dspy_config.gamma_depth),
             node_target_key=self.dspy_config.node_target_key,
             target_min=self.dspy_config.target_min,
             target_max=self.dspy_config.target_max,
+            root_target_partial=bool(self.dspy_config.root_target_partial),
+            node_target_partial=bool(self.dspy_config.node_target_partial),
+            supervised_node_units=self.dspy_config.supervised_node_units,
+            max_concurrency=int(self.dspy_config.max_concurrency),
+            max_in_flight_docs=int(self.dspy_config.max_in_flight_docs),
+            recompression_rounds=int(self.dspy_config.recompression_rounds),
+            no_mention_sentinel=self.dspy_config.no_mention_sentinel,
+            meta_refusal_pattern=self.dspy_config.meta_refusal_pattern,
+            enable_meta_refusal_guard=bool(self.dspy_config.enable_meta_refusal_guard),
+            max_refusal_retries=int(self.dspy_config.max_refusal_retries),
+            max_completion_tokens=self.dspy_config.max_completion_tokens,
+            f_readout_mode=str(self.dspy_config.f_readout_mode),
+            section_headers=tuple(self.dspy_config.section_headers or ()),
+            section_target_map=dict(self.dspy_config.section_target_map or {}),
+            role_prompt_policy=self.dspy_config.role_prompt_policy,
+            trace_checkpoint_path=self.dspy_config.trace_checkpoint_path,
+            compress_traces=bool(self.dspy_config.compress_traces),
+            default_extra_body=dict(lm.get("extra_body") or lm.get("default_extra_body") or {}),
             audit_laws=bool(self.dspy_config.audit_laws),
             metadata=dict(self.dspy_config.metadata or {}),
         )
-        super().__init__(llm_config, predict_fn=predict_fn or _program_predict_fn(program))
+        super().__init__(
+            llm_config,
+            predict_fn=predict_fn or _program_predict_fn(program),
+            chat_client=chat_client,
+            token_count_fn=token_count_fn,
+        )
+
+    def configure_objective(self, objective: Any | None) -> None:
+        """Translate ``ObjectiveSpec`` weights & ``gamma_depth`` into DSPy weighting."""
+
+        super().configure_objective(objective)
+        if objective is None:
+            self.dspy_config = replace(self.dspy_config, objective_law_active=False)
+            return
+        local_weight = float(getattr(objective, "local_law_weight", 0.0) or 0.0)
+        gamma = float(getattr(objective, "gamma_depth", 1.0))
+        if local_weight > 0.0:
+            components = dict(getattr(objective, "local_law_component_weights", {}) or {})
+            self.dspy_config = replace(
+                self.dspy_config,
+                root_weight=float(getattr(objective, "root_share", 1.0)),
+                leaf_weight=float(components.get("leaf_preservation", 0.0)),
+                merge_weight=float(components.get("merge_preservation", 0.0)),
+                recompression_weight=float(components.get("on_range_idempotence", 0.0)),
+                gamma_depth=gamma,
+                objective_law_active=True,
+            )
+        else:
+            self.dspy_config = replace(
+                self.dspy_config,
+                gamma_depth=gamma,
+                objective_law_active=False,
+            )
+
+    def initial_frozen_f_artifact(self, *, output_dir: Path | None = None) -> Mapping[str, Any]:
+        """Materialize a frozen ``f`` artifact when ``f_mode='frozen'`` and ``f_init is None``."""
+
+        f_program = self._dspy_f_program
+        if f_program is None and (self._dspy_lm_configured() or self._dspy_module is not None):
+            try:
+                f_program = self._dspy_new_program("f")
+                self._dspy_f_program = f_program
+            except ImportError:
+                f_program = None
+
+        if f_program is not None and output_dir is not None:
+            try:
+                program_path, persistence = self._dspy_save_program(
+                    f_program,
+                    output_dir=Path(output_dir) / "frozen_f",
+                    kind="f",
+                    iteration=0,
+                )
+                artifact = dict(
+                    self._dspy_learned_artifact(
+                        kind="f",
+                        iteration=0,
+                        rows=(),
+                        split={"train_count": 0, "validation_count": 0, "train_group_count": 0},
+                        program_path=program_path,
+                        program_persistence=persistence,
+                    )
+                )
+                artifact["compile_executed"] = False
+                artifact["compile_status"] = "frozen"
+                artifact["f_mode"] = "frozen"
+                self._last_f = artifact
+                return artifact
+            except (TypeError, ValueError):
+                pass
+
+        artifact = dict(self._dspy_artifact(super().initial_frozen_f_artifact(output_dir=output_dir)))
+        artifact["f_mode"] = "frozen"
+        artifact["compile_executed"] = False
+        self._last_f = artifact
+        return artifact
 
     def score_roots_with_f(
         self,
@@ -375,47 +529,36 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
         g: Any,
         trees: Sequence[Any],
     ) -> list[Any | None]:
-        """Score all widths through the same parser, including defaults."""
+        """Score all widths through the same parser, including zero-shot C-Trees."""
         learned_artifact = isinstance(f, Mapping) and bool(f.get("program_path"))
-        if self.dspy_config.optimizer != "none" or learned_artifact:
+        g_learned_artifact = isinstance(g, Mapping) and bool(g.get("program_path"))
+        fixed_op = fixed_llm_operator_name(g)
+        if fixed_op is not None and not learned_artifact and self._dspy_f_program is None:
+            return super().score_roots_with_f(f=f, g=g, trees=trees)
+
+        has_dspy_programs = (
+            self.dspy_config.optimizer != "none"
+            or learned_artifact
+            or g_learned_artifact
+            or self._dspy_f_program is not None
+            or self._dspy_g_program is not None
+        )
+        if has_dspy_programs:
             learned = self._score_roots_with_dspy(f=f, g=g, trees=trees)
             if learned is not None:
                 return learned
 
-        out: list[Any | None] = []
-        for tree in trees:
-            prompt = self.render_prompt(tree, f=f, g=g)
-            if self.predict_fn is None:
-                raw = self.config.default_prediction
-            else:
-                raw = self._call_predict_fn(prompt=prompt, tree=tree, f=f, g=g)
-            out.append(self._parse_prediction(raw))
-        return out
+        return super().score_roots_with_f(f=f, g=g, trees=trees)
 
-    def render_prompt(self, tree: Any, *, f: Any = None, g: Any = None) -> str:
-        prompt = super().render_prompt(tree, f=f, g=g)
-        names = self._target_names()
-        if not names:
-            return prompt
-        properties: dict[str, Any] = {}
-        for name in names:
-            field_schema: dict[str, Any] = {"type": "number"}
-            if self.config.target_min is not None:
-                field_schema["minimum"] = float(self.config.target_min)
-            if self.config.target_max is not None:
-                field_schema["maximum"] = float(self.config.target_max)
-            properties[name] = field_schema
-        schema = {
-            "type": "object",
-            "properties": properties,
-            "required": list(names),
-            "additionalProperties": False,
-        }
-        return (
-            f"{prompt}\n\nReturn exactly one JSON object matching this schema; "
-            "do not omit, rename, or add coordinates:\n"
-            f"{json.dumps(schema, separators=(',', ':'))}"
-        )
+    def render_prompt(
+        self,
+        tree: Any,
+        *,
+        f: Any = None,
+        g: Any = None,
+        allow_legacy_slice: bool = True,
+    ) -> str:
+        return super().render_prompt(tree, f=f, g=g, allow_legacy_slice=allow_legacy_slice)
 
     def train_f(
         self,
@@ -525,7 +668,11 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
                 raw_target = metadata.get("oracle_target")
             if raw_target is None:
                 raw_target = getattr(trace, "root_label", None)
-            target = self._parse_named_prediction(raw_target, names)
+            target = self._parse_named_prediction(
+                raw_target,
+                names,
+                allow_partial=bool(self.dspy_config.root_target_partial),
+            )
             if target is None:
                 unit_id = (
                     metadata.get("preference_unit_id")
@@ -562,12 +709,27 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
         return "\n".join(rendered)
 
     def as_statistic(self, *, f: Any = None, g: Any = None) -> Any:
-        # The generic prompted-text statistic is scalar. A vector DSPy program
-        # may expose a faithful state/law statistic downstream; the package
-        # must not silently average coordinates or create a K=1-only law path.
-        if self._target_names():
+        has_runner = (
+            self.predict_fn is not None
+            or self._chat_client is not None
+            or self.config.default_prediction is not None
+            or self._dspy_f_program is not None
+            or self._dspy_g_program is not None
+            or (isinstance(f, Mapping) and bool(f.get("program_path")))
+            or (isinstance(g, Mapping) and bool(g.get("program_path")))
+        )
+        if not has_runner:
             return None
-        return super().as_statistic(f=f, g=g)
+        return _PromptedTextStatistic(family=self, f=f, g=g)
+
+    def _parse_target(self, value: Any) -> Any | None:
+        names = self._target_names()
+        if not names:
+            return self._parse_prediction(value)
+        allow_partial = bool(
+            self.dspy_config.root_target_partial or self.dspy_config.node_target_partial
+        )
+        return self._parse_named_prediction(value, names, allow_partial=allow_partial)
 
     def _parse_prediction(self, value: Any) -> Any | None:
         names = self._target_names()
@@ -576,17 +738,23 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
             if pairs is not None:
                 by_name = {str(key): component for key, component in pairs}
                 if "prediction_json" in by_name:
-                    return super()._parse_prediction(by_name["prediction_json"])
+                    return super()._parse_scalar_prediction(by_name["prediction_json"])
             if hasattr(value, "prediction_json"):
-                return super()._parse_prediction(getattr(value, "prediction_json"))
-            return super()._parse_prediction(value)
-        return self._parse_named_prediction(value, names)
+                return super()._parse_scalar_prediction(getattr(value, "prediction_json"))
+            return super()._parse_scalar_prediction(value)
+        return self._parse_named_prediction(
+            value,
+            names,
+            allow_partial=bool(self.dspy_config.root_target_partial),
+        )
 
     def _parse_named_prediction(
         self,
         value: Any,
         names: Sequence[str],
-    ) -> dict[str, float] | None:
+        *,
+        allow_partial: bool = False,
+    ) -> dict[str, float | None] | None:
         declared = tuple(str(name) for name in names)
         if value is None:
             return None
@@ -598,13 +766,29 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
                 return None
             by_name = dict(normalized)
             if set(by_name) == set(declared):
-                parsed: dict[str, float] = {}
+                parsed: dict[str, float | None] = {}
                 for name in declared:
-                    number = self._vector_number(by_name[name])
+                    raw_val = by_name[name]
+                    if raw_val is None and allow_partial:
+                        parsed[name] = None
+                        continue
+                    number = self._vector_number(raw_val)
                     if number is None:
                         return None
                     parsed[name] = number
-                return parsed
+                return parsed if any(v is not None for v in parsed.values()) else None
+            if allow_partial and by_name and set(by_name) < set(declared):
+                parsed = {}
+                for name in declared:
+                    raw_val = by_name.get(name)
+                    if raw_val is None:
+                        parsed[name] = None
+                        continue
+                    number = self._vector_number(raw_val)
+                    if number is None:
+                        return None
+                    parsed[name] = number
+                return parsed if any(v is not None for v in parsed.values()) else None
             for key in (
                 "prediction_by_target",
                 "prediction_json",
@@ -617,7 +801,9 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
                 "content",
             ):
                 if key in by_name:
-                    parsed = self._parse_named_prediction(by_name[key], declared)
+                    parsed = self._parse_named_prediction(
+                        by_name[key], declared, allow_partial=allow_partial
+                    )
                     if parsed is not None:
                         return parsed
             return None
@@ -639,7 +825,9 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
             nested = getattr(value, attr)
             if nested is value:
                 continue
-            parsed = self._parse_named_prediction(nested, declared)
+            parsed = self._parse_named_prediction(
+                nested, declared, allow_partial=allow_partial
+            )
             if parsed is not None:
                 return parsed
 
@@ -655,7 +843,9 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
                 )
             except (json.JSONDecodeError, TypeError, ValueError):
                 return None
-            return self._parse_named_prediction(decoded, declared)
+            return self._parse_named_prediction(
+                decoded, declared, allow_partial=allow_partial
+            )
 
         # A declared named catalog always uses the vector transport. In
         # particular, K=1 accepts only {"name": value} or its JSON-object
@@ -715,6 +905,9 @@ def build_dspy_family(backend_config: Mapping[str, Any]) -> DSPyFamily:
     api_base = backend_config.get("api_base") or backend_config.get("base_url")
     if api_base is not None:
         lm.setdefault("api_base", api_base)
+    for flat_key in ("api_key", "temperature", "extra_body", "default_extra_body", "seed", "cache", "timeout", "timeout_seconds", "top_p"):
+        if backend_config.get(flat_key) is not None:
+            lm.setdefault(flat_key, backend_config[flat_key])
     if lm != dict(config.lm_config or {}):
         config = replace(config, lm_config=lm)
     program = _first_not_none(
@@ -761,8 +954,13 @@ def build_dspy_family(backend_config: Mapping[str, Any]) -> DSPyFamily:
             backend_config.get("dspy_token_count_fn"),
             backend_config.get("token_count_fn"),
         ),
+        g_metric=_first_not_none(
+            backend_config.get("dspy_g_metric"),
+            backend_config.get("g_metric"),
+        ),
     )
     predict_fn = backend_config.get("predict_fn")
+    chat_client = backend_config.get("chat_client")
     if predict_fn is not None and not callable(predict_fn):
         raise TypeError("dspy predict_fn must be callable")
     if predict_fn is None:
@@ -770,12 +968,15 @@ def build_dspy_family(backend_config: Mapping[str, Any]) -> DSPyFamily:
     if predict_fn is None:
         # Parity with the llm route: auto-build an OpenAI-compatible client
         # from lm_config's api_base when neither program nor predict_fn given.
-        predict_fn = resolve_prompted_predict_fn(
+        predict_fn, resolved_client = resolve_prompted_client_and_predict_fn(
             family.config,
             backend_config,
             family_name="dspy",
         )
+        if chat_client is None:
+            chat_client = resolved_client
     family.predict_fn = predict_fn
+    family._chat_client = chat_client
     return family
 
 

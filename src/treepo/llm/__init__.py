@@ -19,6 +19,7 @@ from treepo.llm.json_records import (
     validate_json_object,
 )
 from treepo.llm.openai_compatible import (
+    ChatCompletionResult,
     ChatMessage,
     OpenAICompatibleChatClient,
     build_chat_client,
@@ -26,6 +27,7 @@ from treepo.llm.openai_compatible import (
 )
 
 __all__ = [
+    "ChatCompletionResult",
     "ChatMessage",
     "DiskCachedEmbeddingClient",
     "EmbeddingClient",

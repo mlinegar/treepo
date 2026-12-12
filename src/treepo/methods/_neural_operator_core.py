@@ -177,7 +177,7 @@ class NeuralOperatorFamily:
         iteration: int,
     ) -> Mapping[str, Any]:
         self._configure_g_execution(g)
-        self._maybe_warmstart(f_init)
+        self._warmstart_role_artifacts(f=f_init, g=g)
         self._configure_g_execution(g)
         return self._train_side(kind="f", traces=traces, iteration=iteration, output_dir=output_dir)
 
@@ -190,9 +190,8 @@ class NeuralOperatorFamily:
         output_dir: Path,
         iteration: int,
     ) -> Any:
-        del f
         self._configure_g_execution(g_init)
-        self._maybe_warmstart(g_init)
+        self._warmstart_role_artifacts(f=f, g=g_init)
         self._configure_g_execution(g_init)
         artifact = self._train_side(
             kind="g", traces=traces, iteration=iteration, output_dir=output_dir
@@ -451,6 +450,58 @@ class NeuralOperatorFamily:
         self._last_artifact = artifact
         return artifact
 
+    def _warmstart_role_artifacts(self, *, f: Any, g: Any) -> None:
+        """Warmstart readout (``f``) and state operator (``g``) by explicit role."""
+
+        if self._model is not None:
+            return
+        f_has = isinstance(f, Mapping) and bool(f.get("weights_path"))
+        g_has = isinstance(g, Mapping) and bool(g.get("weights_path"))
+        if f_has and not g_has:
+            self._maybe_warmstart(f)
+            return
+        if g_has and not f_has:
+            self._maybe_warmstart(g)
+            return
+        if not f_has and not g_has:
+            return
+        f_path = str(f["weights_path"])
+        g_path = str(g["weights_path"])
+        self._maybe_warmstart(f)
+        if f_path == g_path or self._g_execution_mode == "identity" or self._model is None:
+            return
+        g_file = Path(g_path)
+        if not g_file.exists():
+            raise ValueError(
+                f"family={self.name!r} warmstart g artifact points at missing "
+                f"weights_path {str(g_file)!r}"
+            )
+        g_op = g.get("operator_kind")
+        if g_op is not None and str(g_op) != self.operator_kind:
+            raise ValueError(
+                f"family={self.name!r} warmstart operator_kind mismatch: artifact "
+                f"has {g_op!r}, family is {self.operator_kind!r}"
+            )
+        g_arch = g.get("architecture_version")
+        if g_arch != _SHARED_G_ARCHITECTURE_VERSION:
+            raise ValueError(
+                f"family={self.name!r} warmstart checkpoint architecture is "
+                f"{g_arch!r}; expected {_SHARED_G_ARCHITECTURE_VERSION!r}"
+            )
+        g_state = self._torch.load(g_file, map_location=self._device, weights_only=True)
+        merged_state = {
+            key: tensor
+            for key, tensor in self._model.state_dict().items()
+            if self._torch.is_tensor(tensor)
+        }
+        g_prefixes = tuple(f"{name}." for name in getattr(self._model, "g_module_names", ("g",)))
+        for key, tensor in g_state.items():
+            if self._torch.is_tensor(tensor) and any(
+                str(key).startswith(prefix) for prefix in g_prefixes
+            ):
+                merged_state[key] = tensor
+        self._model.load_state_dict(merged_state, strict=True)
+
     def score_roots_with_f(
         self,
         *,
@@ -459,17 +510,7 @@ class NeuralOperatorFamily:
         trees: Sequence[Any],
     ) -> list[Any | None]:
         self._configure_g_execution(g)
-        # f and g artifacts each snapshot the whole shared model at their own
-        # training iteration; scoring must resume from the newest snapshot.
-        candidates = [
-            artifact
-            for artifact in (f, g)
-            if isinstance(artifact, Mapping) and artifact.get("weights_path")
-        ]
-        if candidates:
-            self._maybe_warmstart(
-                max(candidates, key=lambda artifact: int(artifact.get("iteration") or 0))
-            )
+        self._warmstart_role_artifacts(f=f, g=g)
         self._configure_g_execution(g)
         tree_list = list(trees or [])
         if not tree_list:

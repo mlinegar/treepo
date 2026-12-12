@@ -159,6 +159,46 @@ def binary_topology(record: TreeRecord) -> BinaryTopology:
     return BinaryTopology(root=root, children_by_id=children_by_id)
 
 
+def _topology_depths(topology: BinaryTopology) -> dict[str, int]:
+    depths: dict[str, int] = {}
+
+    def walk(node: TreeNode, depth: int) -> None:
+        nid = str(node.node_id)
+        depths[nid] = depth
+        for child in topology.children(node):
+            walk(child, depth + 1)
+
+    walk(topology.root, 0)
+    return depths
+
+
+def _node_unit_keys(record: TreeRecord, trace_index: int, node: TreeNode) -> set[str]:
+    from treepo.methods._grid_axes import tree_doc_id
+
+    doc_id = tree_doc_id(record, trace_index)
+    nid = str(node.node_id)
+    keys = {
+        f"{doc_id}::{nid}",
+        f"{record.tree_id}::{nid}",
+        record.unit_id(nid),
+    }
+    meta_uid = (node.metadata or {}).get("unit_id")
+    if meta_uid is not None and str(meta_uid).strip():
+        keys.add(str(meta_uid).strip())
+    return keys
+
+
+def _descendant_text(node: TreeNode, topology: BinaryTopology) -> str:
+    text = str(node.text or "").strip()
+    if text:
+        return text
+    children = topology.children(node)
+    if not children:
+        return ""
+    parts = [_descendant_text(child, topology) for child in children]
+    return "\n".join(part for part in parts if part).strip()
+
+
 def f_training_records(
     traces: Sequence[Any],
     *,
@@ -177,6 +217,9 @@ def f_training_records(
     resulting state consumed by f is raw node text even though fabricating an
     identity target for a learned g remains disabled.
     """
+
+    raw_allowed = getattr(config, "supervised_node_units", None)
+    allowed_units = None if raw_allowed is None else frozenset(str(u) for u in raw_allowed)
 
     rows: list[dict[str, Any]] = []
     for trace_index, trace in enumerate(traces):
@@ -199,7 +242,13 @@ def f_training_records(
             if target is None or not state:
                 continue
             supervision_role = explicit_supervision_role(metadata, default="root")
-            weight = example_weight(config, metadata, supervision_role=supervision_role)
+            weight = example_weight(
+                config,
+                metadata,
+                supervision_role=supervision_role,
+                call_role="leaf",
+                depth=0,
+            )
             if weight["effective_weight"] <= 0.0:
                 continue
             rows.append(
@@ -220,13 +269,21 @@ def f_training_records(
             continue
 
         topology = binary_topology(record)
+        depths = _topology_depths(topology)
         generated = dict(reduce_states(record, topology) if reduce_states else {})
         root_id = str(topology.root.node_id)
         for node_index, node in enumerate(record.nodes):
             metadata = merged_metadata(record, node)
             if metadata.get("observed") is False:
                 continue
+            is_root = str(node.node_id) == root_id
+            if allowed_units is not None and not is_root:
+                if _node_unit_keys(record, trace_index, node).isdisjoint(allowed_units):
+                    continue
             children = topology.children(node)
+            call_role = (
+                "leaf" if not children else "recompression" if len(children) == 1 else "merge"
+            )
             supervision_role = explicit_supervision_role(
                 metadata,
                 default=node_supervision_role(
@@ -235,22 +292,25 @@ def f_training_records(
                     children=children,
                 ),
             )
+            depth = depths.get(str(node.node_id), 0)
             weight = example_weight(
                 config,
                 metadata,
                 supervision_role=supervision_role,
+                call_role=call_role,
+                depth=depth,
             )
             if weight["effective_weight"] <= 0.0:
                 continue
             target = (
                 target_from_trace(trace, config=config, parse_target=parse_target)
-                if str(node.node_id) == root_id
+                if is_root
                 else target_from_node(node, config=config, parse_target=parse_target)
             )
             if target is None:
                 continue
             if allow_identity_g_input:
-                raw_text = record.text or node.text if str(node.node_id) == root_id else node.text
+                raw_text = record.text or node.text if is_root else node.text
                 state = str(raw_text or "").strip()
                 f_state_source = "identity_raw_text"
             else:
@@ -276,6 +336,9 @@ def f_training_records(
                     "group_id": group_id(record, metadata, fallback=trace_index),
                     "source_split": split_name(metadata),
                     "f_state_source": f_state_source,
+                    "depth": int(depth),
+                    "tree_id": str(record.tree_id),
+                    "node_id": str(node.node_id),
                     **weight,
                     "inputs": ("state",),
                 }
@@ -298,6 +361,10 @@ def g_training_records(
     if not 0.0 <= rate <= 1.0:
         raise ValueError("scheduled_sampling_rate must be in [0, 1]")
     generated_by_trace = generated_states_by_trace or {}
+    raw_allowed = getattr(config, "supervised_node_units", None)
+    allowed_units = None if raw_allowed is None else frozenset(str(u) for u in raw_allowed)
+    require_ref = bool(getattr(config, "require_g_reference_state", False))
+
     rows: list[dict[str, Any]] = []
     for trace_index, trace in enumerate(traces):
         record = TreeRecord.from_value(trace)
@@ -306,18 +373,29 @@ def g_training_records(
             if metadata.get("observed") is False:
                 continue
             target = target_from_trace(trace, config=config, parse_target=parse_target)
+            if target is None:
+                continue
             reference = trace_reference_state(
                 trace,
                 metadata,
                 allow_identity=bool(config.allow_identity_g_targets),
             )
-            if target is None or not reference:
-                continue
-            identity = not has_explicit_trace_reference(trace, metadata)
+            label_only = False
+            if not reference:
+                if require_ref:
+                    continue
+                label_only = True
+            identity = (not label_only) and (not has_explicit_trace_reference(trace, metadata))
             call_role = explicit_g_call_role(metadata, default="leaf")
             default_supervision = "leaf" if call_role == "leaf" else "merge"
             supervision_role = explicit_supervision_role(metadata, default=default_supervision)
-            weight = example_weight(config, metadata, supervision_role=supervision_role)
+            weight = example_weight(
+                config,
+                metadata,
+                supervision_role=supervision_role,
+                call_role=call_role,
+                depth=0,
+            )
             if weight["effective_weight"] <= 0.0:
                 continue
             rows.append(
@@ -331,9 +409,17 @@ def g_training_records(
                     "c3_eligible": call_role == "merge",
                     "group_id": group_id(trace, metadata, fallback=trace_index),
                     "source_split": split_name(metadata),
+                    "depth": 0,
+                    "node_metadata": dict(metadata),
                     **weight,
                     "identity_g_target": identity,
-                    "g_target_source": g_target_source(config, identity),
+                    "g_target_source": (
+                        str(config.g_target_source)
+                        if config.g_target_source
+                        else "label_only_metric"
+                        if label_only
+                        else g_target_source(config, identity)
+                    ),
                     "scheduled_sampling_rate": rate,
                     "used_generated_children": False,
                     "inputs": ("prompt",),
@@ -342,12 +428,16 @@ def g_training_records(
             continue
 
         topology = binary_topology(record)
+        depths = _topology_depths(topology)
         root_id = str(topology.root.node_id)
         generated_states = generated_by_trace.get(trace_index, {})
         for node_index, node in enumerate(record.nodes):
             metadata = merged_metadata(record, node)
             if metadata.get("observed") is False:
                 continue
+            if allowed_units is not None:
+                if _node_unit_keys(record, trace_index, node).isdisjoint(allowed_units):
+                    continue
             children = topology.children(node)
             call_role = (
                 "leaf" if not children else "recompression" if len(children) == 1 else "merge"
@@ -357,10 +447,13 @@ def g_training_records(
                 root_id=root_id,
                 children=children,
             )
+            depth = depths.get(str(node.node_id), 0)
             weight = example_weight(
                 config,
                 metadata,
                 supervision_role=supervision_role,
+                call_role=call_role,
+                depth=depth,
             )
             if weight["effective_weight"] <= 0.0:
                 continue
@@ -380,14 +473,21 @@ def g_training_records(
                     allow_fallback=bool(config.allow_identity_g_targets),
                 )
             else:
-                child_states = [
-                    reference_state(
+                child_states: list[str] = []
+                for child in children:
+                    ref_child = reference_state(
                         child,
                         fallback=str(child.text or ""),
                         allow_fallback=bool(config.allow_identity_g_targets),
                     )
-                    for child in children
-                ]
+                    if not ref_child and not require_ref:
+                        gen_child = str(generated_states.get(str(child.node_id)) or "").strip()
+                        if gen_child:
+                            ref_child = gen_child
+                            used_generated_children = True
+                        else:
+                            ref_child = _descendant_text(child, topology)
+                    child_states.append(ref_child)
                 sampled_child_states = list(child_states)
                 for child_index, child in enumerate(children):
                     generated = str(generated_states.get(str(child.node_id)) or "").strip()
@@ -415,9 +515,12 @@ def g_training_records(
                     fallback="\n".join(value for value in child_states if value),
                     allow_fallback=bool(config.allow_identity_g_targets),
                 )
+            label_only = False
             if not reference:
-                continue
-            identity = not has_explicit_node_reference(node)
+                if require_ref:
+                    continue
+                label_only = True
+            identity = (not label_only) and (not has_explicit_node_reference(node))
             rows.append(
                 {
                     "prompt": prompt,
@@ -430,9 +533,19 @@ def g_training_records(
                     ),
                     "group_id": group_id(record, metadata, fallback=trace_index),
                     "source_split": split_name(metadata),
+                    "depth": int(depth),
+                    "tree_id": str(record.tree_id),
+                    "node_id": str(node.node_id),
+                    "node_metadata": dict(metadata),
                     **weight,
                     "identity_g_target": identity,
-                    "g_target_source": g_target_source(config, identity),
+                    "g_target_source": (
+                        str(config.g_target_source)
+                        if config.g_target_source
+                        else "label_only_metric"
+                        if label_only
+                        else g_target_source(config, identity)
+                    ),
                     "c3_eligible": call_role == "merge",
                     "scheduled_sampling_rate": rate,
                     "used_generated_children": used_generated_children,
@@ -546,8 +659,10 @@ def example_weight(
     metadata: Mapping[str, Any],
     *,
     supervision_role: str,
+    call_role: str | None = None,
+    depth: int = 0,
 ) -> dict[str, Any]:
-    """Return one effective weight with IPW and role weight applied once."""
+    """Return one effective weight with IPW, role weight, and optional depth discount."""
 
     resolved_propensity = resolve_effective_propensity(metadata)
     propensity = resolved_propensity.propensity
@@ -577,8 +692,26 @@ def example_weight(
         base_effective = raw / propensity
         source = "unit_weight_over_propensity"
 
-    role_weight = nonnegative_weight(getattr(config, f"{str(supervision_role)}_weight", 1.0))
-    effective = float(base_effective) * role_weight
+    if bool(getattr(config, "objective_law_active", False)) and call_role is not None:
+        if call_role == "leaf":
+            call_w = nonnegative_weight(getattr(config, "leaf_weight", 0.0))
+        elif call_role == "recompression":
+            rec_w = getattr(config, "recompression_weight", None)
+            call_w = nonnegative_weight(
+                rec_w if rec_w is not None else getattr(config, "merge_weight", 0.0)
+            )
+        else:
+            call_w = nonnegative_weight(getattr(config, "merge_weight", 0.0))
+        if str(supervision_role) == "root":
+            role_weight = nonnegative_weight(getattr(config, "root_weight", 0.0)) + call_w
+        else:
+            role_weight = call_w
+    else:
+        role_weight = nonnegative_weight(getattr(config, f"{str(supervision_role)}_weight", 1.0))
+
+    gamma = float(getattr(config, "gamma_depth", 1.0))
+    depth_factor = float(gamma ** max(0, int(depth))) if depth > 0 and gamma != 1.0 else 1.0
+    effective = float(base_effective) * role_weight * depth_factor
     cap = config.importance_weight_cap
     if cap is not None:
         effective = min(effective, float(cap))
@@ -586,6 +719,7 @@ def example_weight(
         "raw_weight": float(raw),
         "propensity": float(propensity),
         "supervision_weight": float(role_weight),
+        "depth_discount": float(depth_factor),
         "effective_weight": float(effective),
         "propensity_source": propensity_source,
         "weight_source": (
@@ -712,6 +846,13 @@ def target_mapping(value: Any, *, config: Any) -> Any:
     names = tuple(str(name) for name in (config.target_names or ()))
     if names and all(name in value for name in names):
         return {name: value[name] for name in names}
+    if (
+        names
+        and bool(getattr(config, "root_target_partial", False) or getattr(config, "node_target_partial", False))
+        and value
+        and set(str(k) for k in value) <= set(names)
+    ):
+        return {name: value.get(name) for name in names}
     return value
 
 

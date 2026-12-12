@@ -11,7 +11,7 @@ from collections.abc import Mapping as MappingABC, Sequence as SequenceABC
 from dataclasses import asdict, dataclass, field, is_dataclass
 import json
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from treepo.common import jsonable
 from treepo.state import TaskState, make_unit_id, state_from_value, state_to_dict
@@ -478,12 +478,224 @@ def _float_or_default(value: Any, default: float) -> float:
 
 
 def _infer_law_kind(node: TreeNode, tree: TreeRecord) -> str:
-    root = tree.root()
-    if root is not None and str(root.node_id) == str(node.node_id) and not node.has_children():
+    node_id = str(node.node_id)
+    child_ids: list[str] = []
+    for child_id in (node.left_child_id, node.right_child_id):
+        if child_id is not None:
+            cid = str(child_id)
+            if cid not in child_ids:
+                child_ids.append(cid)
+    for candidate in tree.nodes:
+        if candidate.parent_id is not None and str(candidate.parent_id) == node_id:
+            cid = str(candidate.node_id)
+            if cid not in child_ids:
+                child_ids.append(cid)
+    if not child_ids:
+        return "leaf_preservation"
+    if len(child_ids) == 1:
         return "on_range_idempotence"
-    if node.has_children():
-        return "merge_preservation"
-    return "leaf_preservation"
+    return "merge_preservation"
+
+
+def build_balanced_tree_record(
+    tree_id: str,
+    leaves: Sequence[TreeNode | Mapping[str, Any] | str],
+    *,
+    doc_id: str | None = None,
+    text: str | None = None,
+    root_label: Any = None,
+    metadata: Mapping[str, Any] | None = None,
+    merge_metadata_fn: Callable[[TreeNode, TreeNode, int, int], Mapping[str, Any]] | None = None,
+    merge_label_fn: Callable[[TreeNode, TreeNode, int, int], Any] | None = None,
+    merge_state_fn: Callable[[TreeNode, TreeNode, int, int], Any] | None = None,
+    root_node_id: str = "root",
+    join_text: str = "\n",
+) -> TreeRecord:
+    """Build a canonical balanced binary ``TreeRecord`` with ``2L - 1`` nodes.
+
+    Uses :func:`treepo.schedule.merge_order` with ``schedule="balanced"`` so
+    odd leaves carry directly upward into their parent merge without fake unary
+    odd-carry nodes. For ``L == 1``, returns a single root-leaf node.
+    """
+
+    from treepo.schedule import merge_order
+
+    raw_leaves = list(leaves or ())
+    if not raw_leaves:
+        raise ValueError("build_balanced_tree_record requires at least one leaf")
+
+    normalized_leaves: list[TreeNode] = []
+    used_ids: set[str] = set()
+    for idx, item in enumerate(raw_leaves):
+        if isinstance(item, str):
+            base = TreeNode(
+                node_id=f"leaf_{idx}",
+                unit_type="leaf",
+                text=item,
+                level=0,
+                position=idx,
+            )
+        elif isinstance(item, TreeNode):
+            base = item
+        elif isinstance(item, MappingABC):
+            row = dict(item)
+            row.setdefault("node_id", f"leaf_{idx}")
+            row.setdefault("unit_type", "leaf")
+            base = TreeNode.from_value(row)
+        else:
+            base = TreeNode.from_value(item)
+        node_id = str(base.node_id or "").strip() or f"leaf_{idx}"
+        if node_id in used_ids:
+            raise ValueError(f"duplicate leaf node_id in build_balanced_tree_record: {node_id!r}")
+        used_ids.add(node_id)
+        normalized_leaves.append(
+            TreeNode(
+                node_id=node_id,
+                unit_type=str(base.unit_type or "leaf"),
+                text=str(base.text or ""),
+                level=0,
+                position=idx,
+                parent_id=None,
+                left_child_id=None,
+                right_child_id=None,
+                label=base.label,
+                state=base.state,
+                metadata=dict(base.metadata or {}),
+            )
+        )
+
+    full_text = (
+        str(text)
+        if text is not None
+        else str(join_text).join(leaf.text for leaf in normalized_leaves)
+    )
+    resolved_doc_id = str(tree_id) if doc_id is None else str(doc_id)
+    record_meta = dict(metadata or {})
+
+    if len(normalized_leaves) == 1:
+        only = normalized_leaves[0]
+        resolved_root_label = root_label if root_label is not None else only.label
+        singleton_root = TreeNode(
+            node_id=only.node_id,
+            unit_type="root",
+            text=only.text if only.text else full_text,
+            level=0,
+            position=0,
+            parent_id=None,
+            left_child_id=None,
+            right_child_id=None,
+            label=only.label if only.label is not None else resolved_root_label,
+            state=only.state,
+            metadata=dict(only.metadata or {}),
+        )
+        return TreeRecord(
+            tree_id=str(tree_id),
+            doc_id=resolved_doc_id,
+            text=full_text,
+            root_label=resolved_root_label,
+            nodes=(singleton_root,),
+            metadata=record_meta,
+        )
+
+    pairs = merge_order(len(normalized_leaves), schedule="balanced")
+    total_nodes = len(normalized_leaves) + len(pairs)
+    node_levels: list[int] = [0] * total_nodes
+    level_counts: dict[int, int] = {0: len(normalized_leaves)}
+    node_ids: list[str] = [leaf.node_id for leaf in normalized_leaves]
+    parent_by_index: list[str | None] = [None] * total_nodes
+    children_by_merge: list[tuple[int, int]] = []
+
+    for merge_idx, (left_idx, right_idx) in enumerate(pairs):
+        node_idx = len(normalized_leaves) + merge_idx
+        level = max(node_levels[left_idx], node_levels[right_idx]) + 1
+        node_levels[node_idx] = level
+        pos = level_counts.get(level, 0)
+        level_counts[level] = pos + 1
+        is_root = merge_idx == len(pairs) - 1
+        candidate_id = str(root_node_id) if is_root else f"merge_{level}_{pos}"
+        if candidate_id in used_ids:
+            candidate_id = f"{candidate_id}_{merge_idx}"
+        used_ids.add(candidate_id)
+        node_ids.append(candidate_id)
+        parent_by_index[left_idx] = candidate_id
+        parent_by_index[right_idx] = candidate_id
+        children_by_merge.append((left_idx, right_idx))
+
+    built_nodes: list[TreeNode] = []
+    for idx, leaf in enumerate(normalized_leaves):
+        built_nodes.append(
+            TreeNode(
+                node_id=leaf.node_id,
+                unit_type=leaf.unit_type,
+                text=leaf.text,
+                level=0,
+                position=idx,
+                parent_id=parent_by_index[idx],
+                left_child_id=None,
+                right_child_id=None,
+                label=leaf.label,
+                state=leaf.state,
+                metadata=dict(leaf.metadata or {}),
+            )
+        )
+
+    pos_counters: dict[int, int] = {}
+    for merge_idx, (left_idx, right_idx) in enumerate(children_by_merge):
+        node_idx = len(normalized_leaves) + merge_idx
+        left_node = built_nodes[left_idx]
+        right_node = built_nodes[right_idx]
+        level = node_levels[node_idx]
+        pos = pos_counters.get(level, 0)
+        pos_counters[level] = pos + 1
+        is_root = merge_idx == len(children_by_merge) - 1
+        node_meta: dict[str, Any] = {}
+        left_start = left_node.metadata.get("char_start")
+        right_end = right_node.metadata.get("char_end")
+        if left_start is not None:
+            node_meta["char_start"] = left_start
+        if right_end is not None:
+            node_meta["char_end"] = right_end
+        if merge_metadata_fn is not None:
+            node_meta.update(dict(merge_metadata_fn(left_node, right_node, level, pos) or {}))
+        label = (
+            merge_label_fn(left_node, right_node, level, pos)
+            if merge_label_fn is not None
+            else None
+        )
+        if is_root and root_label is not None:
+            label = root_label
+        state = (
+            merge_state_fn(left_node, right_node, level, pos)
+            if merge_state_fn is not None
+            else None
+        )
+        node_text = full_text if is_root else str(join_text).join(
+            part for part in (left_node.text, right_node.text) if part
+        )
+        built_nodes.append(
+            TreeNode(
+                node_id=node_ids[node_idx],
+                unit_type="root" if is_root else "merge",
+                text=node_text,
+                level=level,
+                position=pos,
+                parent_id=parent_by_index[node_idx],
+                left_child_id=left_node.node_id,
+                right_child_id=right_node.node_id,
+                label=label,
+                state=state,
+                metadata=node_meta,
+            )
+        )
+
+    return TreeRecord(
+        tree_id=str(tree_id),
+        doc_id=resolved_doc_id,
+        text=full_text,
+        root_label=root_label if root_label is not None else built_nodes[-1].label,
+        nodes=tuple(built_nodes),
+        metadata=record_meta,
+    )
 
 
 def _maybe_json(value: Any) -> Any:
@@ -603,6 +815,7 @@ def tree_row_id(tree: Any, index: int, *, fallback_prefix: str | None = "tree") 
 __all__ = [
     "TreeNode",
     "TreeRecord",
+    "build_balanced_tree_record",
     "iter_tree_units",
     "load_tree_records",
     "local_law_rows_from_tree_records",

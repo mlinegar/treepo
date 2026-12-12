@@ -68,6 +68,7 @@ print(json.dumps({
             "l1_oracle_metric_schema",
             "normalize_g_mode",
             "oracle_vector_l1",
+            "predict",
             "state_from_value",
             "state_to_dict",
             "write_tree_visualization_html",

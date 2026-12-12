@@ -24,8 +24,10 @@ from treepo.methods._supervision import (
 from treepo.methods._topology_contract import TopologyContract, resolve_topology_contract
 from treepo.methods.artifact_alignment import validate_artifact_alignment_before_fit
 from treepo.methods.contracts import (
+    F_MODE_TRAINED,
     G_MODE_IDENTITY,
     G_MODE_LEARNED,
+    normalize_f_mode,
     normalize_g_mode,
 )
 from treepo.methods.preference import PreferenceDataset
@@ -37,6 +39,7 @@ def fit(spec: Any) -> Any:
     """Run one alternating f/g ladder described by ``spec``."""
     started = time.perf_counter()
     g_mode = normalize_g_mode(getattr(spec, "g_mode", G_MODE_LEARNED))
+    f_mode = normalize_f_mode(getattr(spec, "f_mode", F_MODE_TRAINED))
     backend_config = dict(spec.backend_config or {})
     axis = dict(spec.axis or {})
     initial = spec.initial_artifacts or {}
@@ -168,6 +171,7 @@ def fit(spec: Any) -> Any:
         objective=objective,
         reporting_oracle_targets=oracle_targets,
         g_mode=g_mode,
+        f_mode=f_mode,
         topology_contract=topology.to_dict(),
     )
 
@@ -182,6 +186,23 @@ def fit(spec: Any) -> Any:
             level=supervision_level, overrides=supervision_overrides
         ),
         wall_seconds=time.perf_counter() - started,
+        runtime_backend_defaults={
+            k: v
+            for k, v in backend_config.items()
+            if k
+            not in {
+                "output_dir",
+                "objective",
+                "supervised_node_units",
+                "root_observed_doc_ids",
+                "root_weight",
+                "leaf_weight",
+                "merge_weight",
+                "recompression_weight",
+                "local_law_weight",
+                "trace_checkpoint_path",
+            }
+        },
     )
 
 

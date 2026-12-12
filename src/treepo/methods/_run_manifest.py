@@ -67,6 +67,7 @@ def write_manifest(
         "family": str(spec.family or ""),
         "schedule": str(spec.schedule),
         "g_mode": str(getattr(spec, "g_mode", "undeclared")),
+        "f_mode": str(getattr(spec, "f_mode", "trained")),
         "initial_artifacts": dict(spec.initial_artifacts or {}),
         "artifact_alignment": dict(getattr(spec, "artifact_alignment", None) or {}),
         "axis": dict(spec.axis or {}),

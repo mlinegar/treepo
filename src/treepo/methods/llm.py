@@ -1,22 +1,65 @@
-"""Provider-neutral LLM family for :mod:`treepo.methods`.
+"""Provider-neutral pure-LLM family for :mod:`treepo.methods`.
 
-This is deliberately small: it owns prompt/artifact plumbing and accepts an
-optional injected ``predict_fn``. Concrete OpenAI/vLLM/DSPy clients can live in
-application code and either pass that callable or replace the registered family.
+Executes identity (``g(X)=X``) and fixed pure-LLM C-Tree operators
+(``prompted_ctree_g``, ``exact_additive_merge_g``, explicit
+``chunk_and_average_no_merge`` ablation) over :mod:`treepo.methods._llm_tree`
+with role-explicit prompts, lossless sentinel merge bypass, runtime
+meta-refusal recovery, explicit truncation/overflow checks, single-pool
+concurrent DAG execution, and real ``TokenUsage`` accounting.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
 import inspect
 import json
-import re
-from dataclasses import asdict, dataclass, field
+import math
 from pathlib import Path
+import re
+import time
 from typing import Any, Callable, Mapping, Sequence
 
-from treepo.llm.openai_compatible import render_chat_payload
+from treepo.forest import oracle_vector_l1
+from treepo.llm.json_records import TokenUsage
+from treepo.llm.openai_compatible import (
+    ChatCompletionResult,
+    ChatMessage,
+    OpenAICompatibleChatClient,
+    render_chat_payload,
+)
 from treepo.local_law import LawKind, LocalLawAuditRow
 from treepo.methods._family_config import coerce_family_config
+from treepo.methods._llm_tree import (
+    FIXED_OPERATOR_CHUNK_AND_AVERAGE,
+    FIXED_OPERATOR_EXACT_ADDITIVE_MERGE,
+    FIXED_OPERATOR_PROMPTED_CTREE,
+    META_REFUSAL_RE,
+    NO_MENTION_SENTINEL,
+    CallExecutionOutcome,
+    NodeCallTrace,
+    RolePromptPolicy,
+    TreeExecutionTrace,
+    _plan_tree_execution,
+    aggregate_llm_telemetry,
+    build_call_audit_records,
+    chunk_and_average_no_merge_g_artifact,
+    combine_delta_mass,
+    count_tokens,
+    exact_additive_merge_g_artifact,
+    execute_llm_trees,
+    extract_section,
+    fixed_llm_operator_name,
+    invoke_chat_with_refusal_guard,
+    is_no_mention,
+    normalize_truncation_policy,
+    parse_delta_mass_json,
+    prepare_bounded_text,
+    prompted_ctree_g_artifact,
+    readout_delta_mass_rile,
+    summary_length_stats,
+    tree_config_digest,
+)
 from treepo.state import state_to_dict
 
 PredictFn = Callable[..., Any]
@@ -35,23 +78,106 @@ class PromptedLLMFamilyConfig:
     max_tokens: int = 16
     max_prompt_chars: int = 4000
     score_regex: str = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
-    default_prediction: float | None = None
+    default_prediction: Any = None
     min_score: float | None = None
     max_score: float | None = None
     # Proxy-law auditing is on by default. Model-backed C1 leaf-readout and
     # realized C3 composed-vs-direct checks cost one model call per row. Set
-    # audit_laws=False to omit them. This binary text grammar has no unary
-    # recompression call, so it emits no C2 row.
+    # audit_laws=False to omit them.
     audit_laws: bool = True
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    # Serving & concurrency options (append-only for positional compatibility)
+    api_bases: tuple[str, ...] = ()
+    default_extra_body: Mapping[str, Any] = field(default_factory=dict)
+    max_retries: int = 3
+    retry_backoff_seconds: float = 0.5
+    max_concurrency: int = 1
+    max_in_flight_docs: int = 16
+    # Pure-LLM C-Tree execution controls
+    recompression_rounds: int = 0
+    no_mention_sentinel: str | None = None
+    meta_refusal_pattern: str | None = None
+    enable_meta_refusal_guard: bool = True
+    max_refusal_retries: int = 2
+    truncation_policy: str | None = None
+    max_context_tokens: int | None = None
+    max_completion_tokens: int | None = None
+    prompt_overhead_tokens: int = 256
+    max_input_chars: int | None = None
+    # Joint named-vector & shared-tree readout schema
+    target_names: tuple[str, ...] = ()
+    target_oracle_ids: tuple[str, ...] = ()
+    target_dim: int | None = None
+    target_key: str | None = None
+    target_vector_key: str | None = None
+    node_target_key: str | None = None
+    node_target_exclusive: bool = False
+    target_min: float | None = None
+    target_max: float | None = None
+    root_target_partial: bool = False
+    node_target_partial: bool = False
+    f_readout_mode: str = "joint_json"
+    section_headers: tuple[str, ...] = ()
+    section_target_map: Mapping[str, str] = field(default_factory=dict)
+    per_target_system_prompts: Mapping[str, str] = field(default_factory=dict)
+    per_target_prompt_templates: Mapping[str, str] = field(default_factory=dict)
+    role_prompt_policy: Mapping[str, Any] | RolePromptPolicy | None = None
+    trace_checkpoint_path: str | None = None
+    compress_traces: bool = False
+    # Objective / local-law weights (configured by configure_objective)
+    root_weight: float = 1.0
+    leaf_weight: float = 1.0
+    merge_weight: float = 1.0
+    recompression_weight: float | None = None
+    gamma_depth: float = 1.0
+    supervised_node_units: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.api_bases:
+            object.__setattr__(self, "api_bases", tuple(str(b) for b in self.api_bases if str(b)))
+        if self.target_names:
+            object.__setattr__(self, "target_names", tuple(str(n).strip() for n in self.target_names))
+        if self.target_oracle_ids:
+            object.__setattr__(
+                self,
+                "target_oracle_ids",
+                tuple(str(o).strip() for o in self.target_oracle_ids),
+            )
+        if self.section_headers:
+            object.__setattr__(
+                self,
+                "section_headers",
+                tuple(str(h).strip() for h in self.section_headers if str(h).strip()),
+            )
+        if self.supervised_node_units is not None:
+            object.__setattr__(
+                self,
+                "supervised_node_units",
+                tuple(str(u) for u in self.supervised_node_units),
+            )
+        readout_mode = str(self.f_readout_mode or "joint_json").strip().lower()
+        if readout_mode not in {"joint_json", "per_target_section"}:
+            raise ValueError(
+                "f_readout_mode must be 'joint_json' or 'per_target_section', "
+                f"got {self.f_readout_mode!r}"
+            )
+        object.__setattr__(self, "f_readout_mode", readout_mode)
+        if self.truncation_policy is not None:
+            object.__setattr__(
+                self,
+                "truncation_policy",
+                normalize_truncation_policy(self.truncation_policy),
+            )
 
 
 class PromptedLLMFamily:
-    """Minimal prompt-backed family runtime.
+    """Pure-LLM family runtime for identity and fixed C-Tree execution.
 
-    Without ``predict_fn`` it records artifacts and returns ``default_prediction``
-    when configured, otherwise ``None``. With ``predict_fn`` it renders a prompt
-    per tree and parses a numeric response.
+    Supports all non-learned pure-LLM arms: full-doc direct, explicit-prefix
+    truncated direct, flat summarize-then-score, explicit chunk-and-average
+    no-merge ablation, leaf-score + exact additive merge, zero-shot C-Tree
+    (per-dim), and shared multi-dimension C-Trees (``K > 1``,
+    ``root_target_partial=True``, ``f_readout_mode='per_target_section'``).
     """
 
     name = "llm"
@@ -61,11 +187,51 @@ class PromptedLLMFamily:
         config: PromptedLLMFamilyConfig | None = None,
         *,
         predict_fn: PredictFn | None = None,
+        chat_client: Any = None,
+        token_count_fn: Callable[[str], int] | None = None,
     ) -> None:
         self.config = config or PromptedLLMFamilyConfig()
         self.predict_fn = predict_fn
+        self._chat_client = chat_client
+        self._token_count_fn = token_count_fn
         self._last_f: Mapping[str, Any] | None = None
         self._last_g: Mapping[str, Any] | None = None
+        self._objective: Any | None = None
+        self._last_eval_traces: list[TreeExecutionTrace] = []
+        self._last_eval_tree_ids: tuple[str, ...] = ()
+        self._last_eval_call_audit_records: list[dict[str, Any]] = []
+        self._last_eval_telemetry: dict[str, Any] = {}
+
+    def configure_objective(self, objective: Any | None) -> None:
+        """Adopt a resolved ``ObjectiveSpec`` for local-law weighting & auditing."""
+
+        self._objective = objective
+        if objective is None:
+            return
+        local_weight = float(getattr(objective, "local_law_weight", 0.0) or 0.0)
+        gamma = float(getattr(objective, "gamma_depth", 1.0))
+        if local_weight > 0.0:
+            components = dict(getattr(objective, "local_law_component_weights", {}) or {})
+            self.config = replace(
+                self.config,
+                root_weight=float(getattr(objective, "root_share", 1.0)),
+                leaf_weight=float(components.get("leaf_preservation", 0.0)),
+                merge_weight=float(components.get("merge_preservation", 0.0)),
+                recompression_weight=float(components.get("on_range_idempotence", 0.0)),
+                gamma_depth=gamma,
+            )
+        else:
+            self.config = replace(self.config, gamma_depth=gamma)
+
+    def initial_frozen_f_artifact(self, *, output_dir: Path | None = None) -> Mapping[str, Any]:
+        """Materialize a stable frozen ``f`` artifact when ``f_mode='frozen'``."""
+
+        del output_dir
+        artifact = self._artifact(kind="f", iteration=0, traces=())
+        frozen = dict(artifact)
+        frozen["f_mode"] = "frozen"
+        self._last_f = frozen
+        return frozen
 
     def train_f(
         self,
@@ -93,10 +259,6 @@ class PromptedLLMFamily:
         del g_init, f, output_dir
         artifact = self._artifact(kind="g", iteration=iteration, traces=traces)
         self._last_g = artifact
-        # This built-in family records prompt/training examples but does not
-        # execute a distinct optimizable g program. Report that truthfully so
-        # runtime provenance never equates an emitted artifact with a learned
-        # singleton summary or merge update.
         from treepo.methods.runtime import GTrainOutcome
 
         return GTrainOutcome(
@@ -105,22 +267,740 @@ class PromptedLLMFamily:
             reason="prompted_llm_artifact_only_no_g_program_update",
         )
 
+    def last_eval_traces(self) -> list[dict[str, Any]]:
+        return [trace.to_dict() for trace in self._last_eval_traces]
+
+    def last_eval_call_audit_records(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._last_eval_call_audit_records]
+
+    def last_eval_telemetry(self) -> dict[str, Any]:
+        return dict(self._last_eval_telemetry)
+
+    def _effective_truncation_policy(self) -> str:
+        if self.config.truncation_policy is not None:
+            return normalize_truncation_policy(self.config.truncation_policy)
+        if self.config.max_context_tokens is not None or self.config.max_input_chars is not None:
+            return "error"
+        return "explicit_prefix"
+
+    def _effective_max_completion_tokens(self) -> int:
+        if self.config.max_completion_tokens is not None:
+            return int(self.config.max_completion_tokens)
+        return int(self.config.max_tokens)
+
+    def _invoke_chat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+    ) -> ChatCompletionResult:
+        temp = self.config.temperature if temperature is None else float(temperature)
+        mtok = self._effective_max_completion_tokens() if max_tokens is None else int(max_tokens)
+
+        if self._chat_client is not None and hasattr(self._chat_client, "complete_chat_result"):
+            return self._chat_client.complete_chat_result(
+                messages,
+                temperature=temp,
+                max_tokens=mtok,
+                extra_body=extra_body,
+            )
+
+        if self._chat_client is not None and hasattr(self._chat_client, "complete_chat"):
+            started = time.perf_counter()
+            text = self._chat_client.complete_chat(
+                messages,
+                temperature=temp,
+                max_tokens=mtok,
+                extra_body=extra_body,
+            )
+            return ChatCompletionResult(
+                text=str(text or ""),
+                usage=TokenUsage(),
+                model=str(self.config.model),
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+            )
+
+        if self.predict_fn is None:
+            return ChatCompletionResult(
+                text="" if self.config.default_prediction is None else str(self.config.default_prediction),
+                usage=TokenUsage(),
+                model=str(self.config.model),
+            )
+
+        started = time.perf_counter()
+        user_prompt = ""
+        for msg in reversed(messages):
+            if str(msg.get("role", "")) == "user":
+                user_prompt = str(msg.get("content", ""))
+                break
+        available = {
+            "prompt": user_prompt,
+            "tree": _TextOnlyTree(user_prompt),
+            "messages": [dict(m) for m in messages],
+            "config": self.config,
+        }
+        kwargs = _select_kwargs(self.predict_fn, available)
+        raw = self.predict_fn(**kwargs)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        if isinstance(raw, ChatCompletionResult):
+            return raw
+        return ChatCompletionResult(
+            text=str(raw if raw is not None else ""),
+            usage=TokenUsage(),
+            model=str(self.config.model),
+            latency_ms=latency_ms,
+        )
+
+    def _on_refusal_retry(self, count: int) -> None:
+        if self._chat_client is not None and hasattr(self._chat_client, "record_meta_refusal_retry"):
+            self._chat_client.record_meta_refusal_retry(count)
+
+    def _uses_tree_execution_engine(self, g: Any) -> bool:
+        op = fixed_llm_operator_name(g)
+        if op is not None:
+            return True
+        if self._chat_client is not None:
+            return True
+        if self.config.max_context_tokens is not None or self.config.max_input_chars is not None:
+            return True
+        if self.config.truncation_policy is not None:
+            return True
+        if int(self.config.max_concurrency) > 1:
+            return True
+        if int(self.config.recompression_rounds) > 0:
+            return True
+        if self.config.trace_checkpoint_path is not None:
+            return True
+        if self.config.target_names:
+            return True
+        return False
+
     def score_roots_with_f(
         self,
         *,
         f: Any,
         g: Any,
         trees: Sequence[Any],
-    ) -> list[float | None]:
-        out: list[float | None] = []
-        for tree in trees:
+    ) -> list[Any | None]:
+        tree_list = list(trees or ())
+        if not tree_list:
+            self._last_eval_traces = []
+            self._last_eval_tree_ids = ()
+            self._last_eval_call_audit_records = []
+            self._last_eval_telemetry = {}
+            return []
+
+        if self._uses_tree_execution_engine(g):
+            traces = self._execute_eval_trees(tree_list, f=f, g=g)
+            self._record_eval_traces(traces, tree_list)
+            return [trace.prediction for trace in traces]
+
+        # Minimal legacy path (no chat client, no fixed operator, no overflow/concurrency config)
+        out: list[Any | None] = []
+        for tree in tree_list:
             prompt = self.render_prompt(tree, f=f, g=g)
             if self.predict_fn is None:
-                out.append(self._clamp(self.config.default_prediction))
-                continue
-            raw = self._call_predict_fn(prompt=prompt, tree=tree, f=f, g=g)
+                raw = self.config.default_prediction
+            else:
+                raw = self._call_predict_fn(prompt=prompt, tree=tree, f=f, g=g)
             out.append(self._parse_prediction(raw))
         return out
+
+    def _record_eval_traces(
+        self,
+        traces: Sequence[TreeExecutionTrace],
+        trees: Sequence[Any],
+    ) -> None:
+        _, count_method = count_tokens("x", self._token_count_fn)
+        self._last_eval_traces = list(traces)
+        self._last_eval_tree_ids = tuple(trace.tree_id for trace in traces)
+        self._last_eval_call_audit_records = build_call_audit_records(traces, trees)
+        self._last_eval_telemetry = aggregate_llm_telemetry(traces, count_method=count_method)
+
+    def _resolve_role_prompt_policy(self, g: Any) -> RolePromptPolicy:
+        raw_policy = None
+        if isinstance(g, Mapping) and g.get("role_prompt_policy") is not None:
+            raw_policy = g.get("role_prompt_policy")
+        elif self.config.role_prompt_policy is not None:
+            raw_policy = self.config.role_prompt_policy
+        policy = RolePromptPolicy.from_value(raw_policy)
+        if self.config.section_headers and not policy.section_headers:
+            policy = replace(policy, section_headers=tuple(self.config.section_headers))
+        if self.config.section_target_map and not policy.section_target_map:
+            policy = replace(policy, section_target_map=dict(self.config.section_target_map))
+        return policy
+
+    def _resolve_sentinel(self, g: Any) -> str | None:
+        if isinstance(g, Mapping) and g.get("no_mention_sentinel") is not None:
+            return str(g.get("no_mention_sentinel"))
+        return self.config.no_mention_sentinel
+
+    def _resolve_recompression_rounds(self, g: Any) -> int:
+        if isinstance(g, Mapping) and g.get("recompression_rounds") is not None:
+            return max(0, int(g.get("recompression_rounds") or 0))
+        return max(0, int(self.config.recompression_rounds or 0))
+
+    def _execute_eval_trees(
+        self,
+        trees: Sequence[Any],
+        *,
+        f: Any,
+        g: Any,
+    ) -> list[TreeExecutionTrace]:
+        op = fixed_llm_operator_name(g)
+        if op == FIXED_OPERATOR_CHUNK_AND_AVERAGE:
+            return self._execute_chunk_and_average(trees, f=f, g=g)
+        if op == FIXED_OPERATOR_EXACT_ADDITIVE_MERGE:
+            return self._execute_exact_additive_merge(trees, f=f, g=g)
+
+        policy = self._resolve_role_prompt_policy(g)
+        sentinel = self._resolve_sentinel(g)
+        recomp_rounds = self._resolve_recompression_rounds(g)
+        is_identity = _is_identity_g(g) or op is None
+        trunc_policy = self._effective_truncation_policy()
+        max_ctx = self.config.max_context_tokens
+        max_comp = self._effective_max_completion_tokens()
+        overhead = int(self.config.prompt_overhead_tokens)
+        max_in_chars = self.config.max_input_chars
+        section_headers = tuple(policy.section_headers or self.config.section_headers or ())
+        cfg_digest = tree_config_digest(
+            {
+                "family": self.name,
+                "model": self.config.model,
+                "operator": op or "identity",
+                "recompression_rounds": recomp_rounds,
+                "sentinel": sentinel,
+                "target_names": list(self.config.target_names),
+                "f_readout_mode": self.config.f_readout_mode,
+                "truncation_policy": trunc_policy,
+                "max_context_tokens": max_ctx,
+                "max_input_chars": max_in_chars,
+            }
+        )
+
+        def preflight_doc(
+            _idx: int,
+            _tree: Any,
+            plan: list[Any],
+        ) -> tuple[list[Any], bool, int, bool]:
+            # Check raw leaf inputs before making any HTTP calls.
+            updated = list(plan)
+            any_truncated = False
+            dropped_total = 0
+            for pos, node in enumerate(updated):
+                if node.call_kind != "leaf":
+                    continue
+                prepared, trunc, dropped, overflow = prepare_bounded_text(
+                    node.text,
+                    truncation_policy=trunc_policy,
+                    max_context_tokens=max_ctx,
+                    max_completion_tokens=max_comp,
+                    prompt_overhead_tokens=overhead,
+                    max_input_chars=max_in_chars,
+                    token_count_fn=self._token_count_fn,
+                )
+                if overflow:
+                    return updated, any_truncated, dropped_total, True
+                if trunc:
+                    any_truncated = True
+                    dropped_total += dropped
+                    updated[pos] = replace(node, text=prepared)
+            return updated, any_truncated, dropped_total, False
+
+        def leaf_fn(_idx: int, node: Any, _tree: Any) -> CallExecutionOutcome:
+            if is_identity:
+                return CallExecutionOutcome(text=str(node.text or ""), bypass="identity")
+            if node.total_chunks == 1 and node.is_root:
+                messages = policy.render_flat_summary_messages(node.text, sentinel=sentinel)
+            else:
+                messages = policy.render_leaf_messages(
+                    node.text,
+                    chunk_index=node.chunk_index,
+                    total_chunks=node.total_chunks,
+                    sentinel=sentinel,
+                )
+            return invoke_chat_with_refusal_guard(
+                messages,
+                chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
+                refusal_pattern=self.config.meta_refusal_pattern,
+                enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
+                max_refusal_retries=int(self.config.max_refusal_retries),
+                correction_prompt=policy.refusal_correction_prompt,
+                on_refusal_retry=self._on_refusal_retry,
+            )
+
+        def merge_fn(_idx: int, _node: Any, left: str, right: str, _tree: Any) -> CallExecutionOutcome:
+            if is_identity:
+                parts = [p for p in (left, right) if str(p or "").strip()]
+                return CallExecutionOutcome(text="\n".join(parts), bypass="identity_concat")
+            messages = policy.render_merge_messages(left, right, sentinel=sentinel)
+            return invoke_chat_with_refusal_guard(
+                messages,
+                chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
+                refusal_pattern=self.config.meta_refusal_pattern,
+                enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
+                max_refusal_retries=int(self.config.max_refusal_retries),
+                correction_prompt=policy.refusal_correction_prompt,
+                on_refusal_retry=self._on_refusal_retry,
+            )
+
+        def recompress_fn(
+            _idx: int,
+            _node: Any,
+            summary: str,
+            _round_idx: int,
+            _tree: Any,
+        ) -> CallExecutionOutcome:
+            messages = policy.render_recompress_messages(summary, sentinel=sentinel)
+            return invoke_chat_with_refusal_guard(
+                messages,
+                chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
+                refusal_pattern=self.config.meta_refusal_pattern,
+                enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
+                max_refusal_retries=int(self.config.max_refusal_retries),
+                correction_prompt=policy.refusal_correction_prompt,
+                on_refusal_retry=self._on_refusal_retry,
+            )
+
+        def readout_fn(
+            _idx: int,
+            tree: Any,
+            root_state: str,
+            _nodes: Sequence[NodeCallTrace],
+        ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+            return self._score_state_with_f(
+                root_state,
+                tree=tree,
+                f=f,
+                g=g,
+                policy=policy,
+                sentinel=sentinel,
+            )
+
+        return execute_llm_trees(
+            trees,
+            leaf_fn=leaf_fn,
+            merge_fn=merge_fn,
+            recompress_fn=recompress_fn if recomp_rounds > 0 else None,
+            readout_fn=readout_fn,
+            max_concurrency=int(self.config.max_concurrency),
+            max_in_flight_docs=int(self.config.max_in_flight_docs),
+            recompression_rounds=recomp_rounds,
+            no_mention_sentinel=sentinel if not is_identity else None,
+            section_headers=section_headers,
+            token_count_fn=self._token_count_fn,
+            trace_checkpoint_path=self.config.trace_checkpoint_path,
+            config_digest=cfg_digest,
+            preflight_doc_fn=preflight_doc,
+        )
+
+    def _execute_exact_additive_merge(
+        self,
+        trees: Sequence[Any],
+        *,
+        f: Any,
+        g: Mapping[str, Any],
+    ) -> list[TreeExecutionTrace]:
+        """Leaf LLM count extraction + deterministic exact (Delta, M) merge (zero C3 error)."""
+
+        del f
+        leaf_sys = str(
+            g.get("leaf_system_prompt")
+            or 'Return ONLY valid JSON with keys: {"n_right": int, "n_left": int, "n_total_coded": int}.'
+        )
+        leaf_tmpl = str(
+            g.get("leaf_user_template")
+            or "Excerpt {chunk_number} of {total_chunks}.\n\n{text}"
+        )
+        scale = float(g.get("scale", 100.0))
+        max_comp = self._effective_max_completion_tokens()
+        cfg_digest = tree_config_digest(
+            {
+                "family": self.name,
+                "model": self.config.model,
+                "operator": FIXED_OPERATOR_EXACT_ADDITIVE_MERGE,
+                "scale": scale,
+                "target_names": list(self.config.target_names),
+            }
+        )
+
+        def leaf_fn(_idx: int, node: Any, _tree: Any) -> CallExecutionOutcome:
+            messages = [
+                {"role": "system", "content": leaf_sys},
+                {
+                    "role": "user",
+                    "content": leaf_tmpl.format(
+                        chunk_index=node.chunk_index,
+                        chunk_number=node.chunk_index + 1,
+                        total_chunks=node.total_chunks,
+                        text=node.text,
+                    ),
+                },
+            ]
+            res = self._invoke_chat(messages, max_tokens=max_comp)
+            parsed = parse_delta_mass_json(res.text)
+            if parsed is None:
+                return CallExecutionOutcome(
+                    text="",
+                    usage=res.usage,
+                    latency_ms=res.latency_ms,
+                    status="parse_error",
+                    error=f"unparseable_delta_mass_json: {res.text[:120]!r}",
+                )
+            mass = float(parsed["mass"])
+            delta = float(parsed["delta"])
+            canonical = json.dumps(
+                {
+                    "delta": delta,
+                    "mass": mass,
+                    "n_right": float(parsed["n_right"]),
+                    "n_left": float(parsed["n_left"]),
+                    "rile": (scale * delta / mass) if mass > 0.0 else 0.0,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            return CallExecutionOutcome(
+                text=canonical,
+                usage=res.usage,
+                latency_ms=res.latency_ms,
+                status="ok",
+            )
+
+        def merge_fn(_idx: int, _node: Any, left: str, right: str, _tree: Any) -> CallExecutionOutcome:
+            merged = combine_delta_mass(left, right, scale=scale)
+            return CallExecutionOutcome(
+                text=merged,
+                usage=TokenUsage(),
+                bypass="exact_additive_merge",
+                status="ok" if merged else "parse_error",
+                error=None if merged else "empty_additive_merge_state",
+            )
+
+        def readout_fn(
+            _idx: int,
+            _tree: Any,
+            root_state: str,
+            _nodes: Sequence[NodeCallTrace],
+        ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+            score = readout_delta_mass_rile(root_state, scale=scale)
+            if score is None:
+                return None, [], "parse_error", "unparseable_root_delta_mass"
+            clamped = self._clamp(score)
+            names = self._target_names()
+            if len(names) == 1:
+                return {names[0]: clamped}, [{"bypass": "exact_additive_readout"}], "ok", None
+            return clamped, [{"bypass": "exact_additive_readout"}], "ok", None
+
+        return execute_llm_trees(
+            trees,
+            leaf_fn=leaf_fn,
+            merge_fn=merge_fn,
+            recompress_fn=None,
+            readout_fn=readout_fn,
+            max_concurrency=int(self.config.max_concurrency),
+            max_in_flight_docs=int(self.config.max_in_flight_docs),
+            recompression_rounds=0,
+            no_mention_sentinel=None,
+            token_count_fn=self._token_count_fn,
+            trace_checkpoint_path=self.config.trace_checkpoint_path,
+            config_digest=cfg_digest,
+        )
+
+    def _execute_chunk_and_average(
+        self,
+        trees: Sequence[Any],
+        *,
+        f: Any,
+        g: Any,
+    ) -> list[TreeExecutionTrace]:
+        """Explicit no-merge ablation: score every leaf independently and average."""
+
+        policy = self._resolve_role_prompt_policy(g)
+        sentinel = self._resolve_sentinel(g)
+        _, count_method = count_tokens("x", self._token_count_fn)
+        workers = max(1, int(self.config.max_concurrency))
+
+        planned_docs = [_plan_tree_execution(tree, idx) for idx, tree in enumerate(trees)]
+        leaf_jobs: list[tuple[int, int, Any, Any]] = []
+        for doc_idx, (_tid, _did, _split, plan) in enumerate(planned_docs):
+            leaves = [n for n in plan if n.call_kind == "leaf"]
+            for leaf_pos, node in enumerate(leaves):
+                leaf_jobs.append((doc_idx, leaf_pos, node, trees[doc_idx]))
+
+        def score_one_leaf(job: tuple[int, int, Any, Any]) -> tuple[int, int, Any, NodeCallTrace]:
+            doc_idx, leaf_pos, node, tree = job
+            pred, r_calls, status, err = self._score_state_with_f(
+                node.text,
+                tree=tree,
+                f=f,
+                g=g,
+                policy=policy,
+                sentinel=sentinel,
+            )
+            ptok = sum(int(c.get("prompt_tokens") or 0) for c in r_calls)
+            ctok = sum(int(c.get("completion_tokens") or 0) for c in r_calls)
+            ttok = sum(int(c.get("total_tokens") or 0) for c in r_calls)
+            cached = sum(int(c.get("cached_input_tokens") or 0) for c in r_calls)
+            reason = sum(int(c.get("reasoning_tokens") or 0) for c in r_calls)
+            lat = sum(float(c.get("latency_ms") or 0.0) for c in r_calls)
+            text_repr = json.dumps(pred, sort_keys=True) if pred is not None else ""
+            tok_len, _ = count_tokens(text_repr, self._token_count_fn)
+            ntrace = NodeCallTrace(
+                node_id=node.node_id,
+                height=0,
+                depth=0,
+                call_kind="leaf_readout",
+                is_root=(node.total_chunks == 1),
+                child_ids=(),
+                char_start=node.char_start,
+                char_end=node.char_end,
+                text_summary=text_repr,
+                summary_char_len=len(text_repr),
+                summary_token_len=tok_len,
+                prompt_tokens=ptok,
+                completion_tokens=ctok,
+                total_tokens=ttok,
+                cached_input_tokens=cached,
+                reasoning_tokens=reason,
+                bypass=None,
+                latency_ms=lat,
+                status=status,
+                error=err,
+            )
+            return doc_idx, leaf_pos, pred, ntrace
+
+        if workers <= 1:
+            scored = [score_one_leaf(job) for job in leaf_jobs]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                scored = list(pool.map(score_one_leaf, leaf_jobs))
+
+        by_doc: dict[int, list[tuple[int, Any, NodeCallTrace]]] = {}
+        for doc_idx, leaf_pos, pred, ntrace in scored:
+            by_doc.setdefault(doc_idx, []).append((leaf_pos, pred, ntrace))
+
+        traces: list[TreeExecutionTrace] = []
+        names = self._target_names()
+        for doc_idx, (tree_id, doc_id, split, _plan) in enumerate(planned_docs):
+            entries = sorted(by_doc.get(doc_idx, ()), key=lambda row: row[0])
+            node_traces = tuple(row[2] for row in entries)
+            leaf_preds = [row[1] for row in entries if row[1] is not None]
+            if not leaf_preds:
+                agg_pred: Any = None
+            elif names:
+                agg_map: dict[str, float | None] = {}
+                for name in names:
+                    vals = [
+                        float(p[name])
+                        for p in leaf_preds
+                        if isinstance(p, Mapping) and p.get(name) is not None
+                    ]
+                    agg_map[name] = (sum(vals) / len(vals)) if vals else None
+                agg_pred = agg_map if any(v is not None for v in agg_map.values()) else None
+            else:
+                vals = [float(p) for p in leaf_preds if isinstance(p, (int, float))]
+                agg_pred = self._clamp(sum(vals) / len(vals)) if vals else None
+            doc_prompt = sum(n.prompt_tokens for n in node_traces)
+            doc_completion = sum(n.completion_tokens for n in node_traces)
+            doc_total = sum(n.total_tokens for n in node_traces)
+            peak_prompt = max([0] + [n.prompt_tokens for n in node_traces])
+            traces.append(
+                TreeExecutionTrace(
+                    tree_id=tree_id,
+                    doc_id=doc_id,
+                    split=split,
+                    leaf_count=len(node_traces),
+                    merge_count=0,
+                    recompression_count=0,
+                    root_node_id="chunk_and_average_root",
+                    root_summary="",
+                    pre_recompression_root_summary="",
+                    prediction=agg_pred,
+                    status="ok" if agg_pred is not None else "abstain",
+                    doc_prompt_tokens=doc_prompt,
+                    doc_completion_tokens=doc_completion,
+                    doc_total_tokens=doc_total,
+                    doc_peak_prompt_tokens=peak_prompt,
+                    doc_cached_input_tokens=sum(n.cached_input_tokens for n in node_traces),
+                    doc_reasoning_tokens=sum(n.reasoning_tokens for n in node_traces),
+                    summary_length_tokens=summary_length_stats(
+                        [n.summary_token_len for n in node_traces],
+                        count_method=count_method,
+                    ),
+                    nodes=node_traces,
+                    readout_calls=(),
+                )
+            )
+        return traces
+
+    def _score_state_with_f(
+        self,
+        state_text: str,
+        *,
+        tree: Any,
+        f: Any,
+        g: Any,
+        policy: RolePromptPolicy,
+        sentinel: str | None,
+    ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+        names = self._target_names()
+        if self.predict_fn is None and self._chat_client is None:
+            parsed = self._parse_prediction(self.config.default_prediction)
+            return parsed, [], "ok" if parsed is not None else "abstain", None
+
+        if names and self.config.f_readout_mode == "per_target_section":
+            return self._score_per_target_sections(
+                state_text,
+                tree=tree,
+                f=f,
+                g=g,
+                policy=policy,
+                sentinel=sentinel,
+            )
+
+        if not names and sentinel and is_no_mention(state_text, sentinel):
+            return (
+                None,
+                [
+                    {
+                        "target": "scalar",
+                        "bypass": "root_no_mention",
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cached_input_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "latency_ms": 0.0,
+                        "raw_text": str(state_text),
+                    }
+                ],
+                "abstain",
+                None,
+            )
+
+        proxy = _TextOnlyTree(state_text, metadata=getattr(tree, "metadata", None))
+        prompt = self.render_prompt(proxy, f=f, g=g, allow_legacy_slice=False)
+        messages = [
+            {"role": "system", "content": str(self.config.system_prompt)},
+            {"role": "user", "content": prompt},
+        ]
+        res = self._invoke_chat(messages, max_tokens=int(self.config.max_tokens))
+        parsed = self._parse_prediction(res.text)
+        call_meta = {
+            "target": "joint" if names else "scalar",
+            "prompt_tokens": int(res.usage.input_tokens),
+            "completion_tokens": int(res.usage.output_tokens),
+            "total_tokens": int(res.usage.total_tokens or 0),
+            "cached_input_tokens": int(res.usage.cached_input_tokens),
+            "reasoning_tokens": int(res.usage.reasoning_tokens),
+            "latency_ms": float(res.latency_ms),
+            "raw_text": str(res.text or ""),
+        }
+        status = "ok" if parsed is not None else "parse_error"
+        err = None if parsed is not None else "unparseable_f_prediction"
+        return parsed, [call_meta], status, err
+
+    def _score_per_target_sections(
+        self,
+        state_text: str,
+        *,
+        tree: Any,
+        f: Any,
+        g: Any,
+        policy: RolePromptPolicy,
+        sentinel: str | None,
+    ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+        """Run K targeted scalar scoring calls on extracted sections of ONE shared root state."""
+
+        del f, g
+        names = self._target_names()
+        all_headers = tuple(
+            policy.section_headers
+            or self.config.section_headers
+            or tuple(
+                self.config.section_target_map.get(n, n.upper()) for n in names
+            )
+        )
+        section_map = dict(policy.section_target_map or self.config.section_target_map or {})
+        out: dict[str, float | None] = {}
+        call_records: list[dict[str, Any]] = []
+
+        for target_name in names:
+            header = section_map.get(target_name, target_name.upper())
+            section_text = extract_section(state_text, header, all_headers)
+            if not section_text:
+                section_text = str(sentinel or state_text)
+            if sentinel and is_no_mention(section_text, sentinel) and self.config.root_target_partial:
+                out[target_name] = None
+                call_records.append(
+                    {
+                        "target": target_name,
+                        "section_header": header,
+                        "bypass": "section_no_mention",
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cached_input_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "latency_ms": 0.0,
+                    }
+                )
+                continue
+            sys_prompt = str(
+                self.config.per_target_system_prompts.get(target_name) or self.config.system_prompt
+            )
+            tmpl = str(
+                self.config.per_target_prompt_templates.get(target_name)
+                or self.config.prompt_template
+            )
+            user_prompt = tmpl.format(
+                text=section_text,
+                target_name=target_name,
+                dimension=target_name,
+                supervised_examples="",
+                f_supervised_examples="",
+                g_supervised_examples="",
+                metadata_json=json.dumps(
+                    dict(getattr(tree, "metadata", None) or {}),
+                    sort_keys=True,
+                    default=str,
+                ),
+            )
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            res = self._invoke_chat(messages, max_tokens=int(self.config.max_tokens))
+            val = self._parse_scalar_prediction(res.text)
+            if val is not None:
+                if self.config.target_min is not None and val < float(self.config.target_min):
+                    val = None
+                elif self.config.target_max is not None and val > float(self.config.target_max):
+                    val = None
+            out[target_name] = val
+            call_records.append(
+                {
+                    "target": target_name,
+                    "section_header": header,
+                    "prompt_tokens": int(res.usage.input_tokens),
+                    "completion_tokens": int(res.usage.output_tokens),
+                    "total_tokens": int(res.usage.total_tokens or 0),
+                    "cached_input_tokens": int(res.usage.cached_input_tokens),
+                    "reasoning_tokens": int(res.usage.reasoning_tokens),
+                    "latency_ms": float(res.latency_ms),
+                    "raw_text": str(res.text or ""),
+                }
+            )
+
+        if self.config.root_target_partial:
+            valid = any(v is not None for v in out.values())
+            return (out if valid else None), call_records, ("ok" if valid else "abstain"), None
+        if any(v is None for v in out.values()):
+            return None, call_records, "parse_error", "missing_target_coordinate"
+        return {k: float(v) for k, v in out.items() if v is not None}, call_records, "ok", None
 
     def validate_artifact(self, *, kind: str, artifact: Any) -> None:
         if artifact is None:
@@ -129,20 +1009,67 @@ class PromptedLLMFamily:
             raise TypeError(f"llm {kind} artifact must be a mapping")
 
     def as_statistic(self, *, f: Any = None, g: Any = None) -> Any:
-        if self.predict_fn is None and self.config.default_prediction is None:
+        if (
+            self.predict_fn is None
+            and self._chat_client is None
+            and self.config.default_prediction is None
+        ):
             return None
         return _PromptedTextStatistic(family=self, f=f, g=g)
 
-    def render_prompt(self, tree: Any, *, f: Any = None, g: Any = None) -> str:
+    def render_prompt(
+        self,
+        tree: Any,
+        *,
+        f: Any = None,
+        g: Any = None,
+        allow_legacy_slice: bool = True,
+    ) -> str:
         variables = _prompt_variables(
             tree,
             f=f if f is not None else self._last_f,
             g=g if g is not None else self._last_g,
         )
         text = str(variables.get("text", ""))
-        if len(text) > int(self.config.max_prompt_chars):
+        if self.config.truncation_policy is not None or self.config.max_input_chars is not None:
+            limit_chars = self.config.max_input_chars
+            prepared, _trunc, _dropped, overflow = prepare_bounded_text(
+                text,
+                truncation_policy=self._effective_truncation_policy(),
+                max_context_tokens=self.config.max_context_tokens,
+                max_completion_tokens=self._effective_max_completion_tokens(),
+                prompt_overhead_tokens=int(self.config.prompt_overhead_tokens),
+                max_input_chars=limit_chars,
+                token_count_fn=self._token_count_fn,
+            )
+            if overflow:
+                raise ValueError("input exceeds max_context_tokens")
+            variables["text"] = prepared
+        elif allow_legacy_slice and len(text) > int(self.config.max_prompt_chars):
             variables["text"] = text[: int(self.config.max_prompt_chars)]
-        return str(self.config.prompt_template).format(**variables)
+        prompt = str(self.config.prompt_template).format(**variables)
+        names = self._target_names()
+        if names and self.config.f_readout_mode == "joint_json":
+            properties: dict[str, Any] = {}
+            for name in names:
+                field_schema: dict[str, Any] = {"type": "number"}
+                if self.config.target_min is not None:
+                    field_schema["minimum"] = float(self.config.target_min)
+                if self.config.target_max is not None:
+                    field_schema["maximum"] = float(self.config.target_max)
+                properties[name] = field_schema
+            schema = {
+                "type": "object",
+                "properties": properties,
+                "required": list(names),
+                "additionalProperties": False,
+            }
+            prompt = (
+                f"{prompt}\n\nReturn exactly one JSON object matching this schema; "
+                "do not omit, rename, or add coordinates:\n"
+                f"{json.dumps(schema, separators=(',', ':'))}"
+            )
+        return prompt
 
     def render_chat_payload(self, tree: Any, *, f: Any = None, g: Any = None) -> Mapping[str, Any]:
         return render_chat_payload(
@@ -160,16 +1087,24 @@ class PromptedLLMFamily:
         config_payload = asdict(self.config)
         if config_payload.get("api_key"):
             config_payload["api_key"] = "<redacted>"
-        return {
+        artifact: dict[str, Any] = {
             "kind": f"treepo_llm_{kind}",
             "trained": str(kind),
             "iteration": int(iteration),
             "n_train": int(len(traces)),
             "model": str(self.config.model),
-            "has_predict_fn": self.predict_fn is not None,
+            "has_predict_fn": self.predict_fn is not None or self._chat_client is not None,
             "supervised_examples": examples,
             "config": config_payload,
         }
+        if self._objective is not None:
+            artifact["objective_executed"] = True
+            artifact["objective"] = (
+                self._objective.to_dict()
+                if hasattr(self._objective, "to_dict")
+                else dict(self._objective)
+            )
+        return artifact
 
     def _call_predict_fn(self, *, prompt: str, tree: Any, f: Any = None, g: Any = None) -> Any:
         assert self.predict_fn is not None
@@ -183,25 +1118,127 @@ class PromptedLLMFamily:
         kwargs = _select_kwargs(self.predict_fn, available)
         return self.predict_fn(**kwargs)
 
-    def _parse_prediction(self, value: Any) -> float | None:
+    def _target_names(self) -> tuple[str, ...]:
+        return tuple(str(name) for name in (self.config.target_names or ()))
+
+    def _parse_prediction(self, value: Any) -> Any | None:
+        names = self._target_names()
+        if not names:
+            return self._parse_scalar_prediction(value)
+        return self._parse_named_vector_value(
+            value,
+            names,
+            allow_partial=bool(self.config.root_target_partial),
+        )
+
+    def _parse_scalar_prediction(self, value: Any) -> float | None:
+        if value is None or isinstance(value, bool):
+            return None
         if isinstance(value, Mapping):
             for key in ("score", "prediction", "value", "text", "content"):
                 if key in value:
-                    parsed = self._parse_prediction(value[key])
+                    parsed = self._parse_scalar_prediction(value[key])
                     if parsed is not None:
                         return parsed
             return None
         try:
-            return self._clamp(float(value))
+            num = float(value)
+            if not math.isfinite(num):
+                return None
+            return self._clamp(num)
         except (TypeError, ValueError):
             pass
         match = re.search(str(self.config.score_regex), str(value))
         if match is None:
             return None
         try:
-            return self._clamp(float(match.group(0)))
+            num = float(match.group(0))
+            if not math.isfinite(num):
+                return None
+            return self._clamp(num)
         except ValueError:
             return None
+
+    def _parse_named_vector_value(
+        self,
+        value: Any,
+        names: Sequence[str],
+        *,
+        allow_partial: bool = False,
+    ) -> dict[str, float | None] | None:
+        declared = tuple(str(n) for n in names)
+        if value is None:
+            return None
+        if isinstance(value, Mapping):
+            by_name = {str(k): v for k, v in value.items()}
+            if len(by_name) != len(value):
+                return None
+            if set(by_name) == set(declared):
+                out: dict[str, float | None] = {}
+                for name in declared:
+                    raw = by_name[name]
+                    if raw is None and allow_partial:
+                        out[name] = None
+                        continue
+                    num = self._bounded_vector_number(raw)
+                    if num is None:
+                        return None
+                    out[name] = num
+                return out if any(v is not None for v in out.values()) else None
+            if allow_partial and set(by_name) and set(by_name) < set(declared):
+                out = {}
+                for name in declared:
+                    raw = by_name.get(name)
+                    if raw is None:
+                        out[name] = None
+                        continue
+                    num = self._bounded_vector_number(raw)
+                    if num is None:
+                        return None
+                    out[name] = num
+                return out if any(v is not None for v in out.values()) else None
+            for key in (
+                "prediction_by_target",
+                "prediction_json",
+                "vector_json",
+                "scores_json",
+                "scores",
+                "values",
+                "output",
+                "text",
+                "content",
+            ):
+                if key in by_name:
+                    parsed = self._parse_named_vector_value(
+                        by_name[key], declared, allow_partial=allow_partial
+                    )
+                    if parsed is not None:
+                        return parsed
+            return None
+        if isinstance(value, (str, bytes)):
+            text = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else value
+            stripped = text.strip()
+            try:
+                decoded = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
+            if isinstance(decoded, Mapping):
+                return self._parse_named_vector_value(
+                    decoded, declared, allow_partial=allow_partial
+                )
+        return None
+
+    def _bounded_vector_number(self, value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        if self.config.target_min is not None and number < float(self.config.target_min):
+            return None
+        if self.config.target_max is not None and number > float(self.config.target_max):
+            return None
+        return number
 
     def _clamp(self, value: float | None) -> float | None:
         if value is None:
@@ -215,18 +1252,14 @@ class PromptedLLMFamily:
 
 
 class _PromptedTextStatistic:
-    """ComposableStatistic surface for prompt-backed families.
+    """ComposableStatistic surface for prompt-backed and DSPy text families.
 
-    The composable state is document text: ``encode_leaf`` extracts leaf
-    text, ``merge`` concatenates, ``readout`` prompts the model on the
-    composed text. Its rows are realized readout proxies: the C1-targeted row
-    compares a leaf readout with an available gold leaf score, and the
-    C3-targeted row compares composed-text and direct whole-tree readouts.
-    Scalar agreement does not by itself witness the task-sufficiency relation
-    or universal full merge closure. This grammar exposes only leaf build and
-    binary merge; it has no unary recompression call, so C2 is not applicable
-    and no C2 row is emitted. Predictors that cannot score a unit return
-    ``None`` and that row is skipped rather than fabricated.
+    Uses the canonical ``balanced`` merge schedule. When realized execution
+    traces are available from the family (for fixed or learned ``g``), emits
+    C1/C2/C3 rows directly from realized node states without duplicating live
+    LLM calls. For direct scalar predictors without a non-identity ``g``,
+    preserves the gold-leaf C1 and balanced composed-vs-direct C3 readout
+    proxies without emitting fake C2 rows.
     """
 
     def __init__(self, *, family: "PromptedLLMFamily", f: Any = None, g: Any = None) -> None:
@@ -242,7 +1275,10 @@ class _PromptedTextStatistic:
             supports_local_laws=True,
             metadata={
                 "model": str(family.config.model),
-                "has_predict_fn": family.predict_fn is not None,
+                "has_predict_fn": (
+                    family.predict_fn is not None or family._chat_client is not None
+                ),
+                "schedule": "balanced",
             },
         )
 
@@ -253,13 +1289,13 @@ class _PromptedTextStatistic:
         parts = [str(part) for part in (left, right) if str(part or "").strip()]
         return "\n".join(parts)
 
-    def readout(self, state: Any, query: Any = None) -> float | None:
+    def readout(self, state: Any, query: Any = None) -> Any:
         del query
         proxy = _TextOnlyTree(str(state or ""))
-        predictions = self.family.score_roots_with_f(f=self._f, g=self._g, trees=[proxy])
+        predictions = self.family.score_roots_with_f(f=self._f, g=None, trees=[proxy])
         return predictions[0] if predictions else None
 
-    def predict_tree(self, tree: Any) -> float | None:
+    def predict_tree(self, tree: Any) -> Any:
         predictions = self.family.score_roots_with_f(f=self._f, g=self._g, trees=[tree])
         return predictions[0] if predictions else None
 
@@ -271,34 +1307,59 @@ class _PromptedTextStatistic:
         oracle: Any = None,
     ) -> Sequence[LocalLawAuditRow]:
         del query, oracle
-        from treepo.schedule import merge_depths
+        if not bool(self.family.config.audit_laws):
+            return ()
+
+        from treepo.schedule import fold, merge_depths
         from treepo.tree import tree_leaves, tree_row_id
 
+        unit_list = list(units or ())
+        if not unit_list:
+            return ()
+
+        unit_ids = tuple(tree_row_id(tree, idx, fallback_prefix="tree") for idx, tree in enumerate(unit_list))
+        base_metadata = {"statistic": self.info.name, "state_kind": self.info.state_kind}
+
+        # Reuse realized traces if the family just evaluated these exact trees
+        # under a non-identity fixed/learned g operator (prevents double-calling
+        # live vLLM endpoints and emits C1/C2/C3 rows incl. root merge).
+        cached_traces = getattr(self.family, "_last_eval_traces", None) or []
+        cached_ids = getattr(self.family, "_last_eval_tree_ids", ())
+        has_nonidentity_g = (
+            self._g is not None and not _is_identity_g(self._g)
+        )
+        if cached_traces and tuple(cached_ids) == unit_ids and has_nonidentity_g:
+            return self._rows_from_realized_traces(cached_traces, unit_list, base_metadata)
+
+        # For named vectors without realized traces, emit rows from explicit
+        # node targets/states only if available (never fabricate scalar averages).
+        if self.family._target_names():
+            return ()
+
         rows: list[LocalLawAuditRow] = []
-        for idx, tree in enumerate(list(units or ())):
-            tree_id = tree_row_id(tree, idx, fallback_prefix="tree")
-            base_metadata = {"statistic": self.info.name, "state_kind": self.info.state_kind}
+        for idx, tree in enumerate(unit_list):
+            tree_id = unit_ids[idx]
             leaves = list(tree_leaves(tree) or ())
             texts = [self.encode_leaf(leaf) for leaf in leaves]
-            state = ""
-            for text in texts:
-                state = self.merge(state, text)
-            if not bool(self.family.config.audit_laws):
-                continue
-            depths = merge_depths(len(leaves), schedule="left_to_right") if leaves else []
+            state = fold(texts, self.merge, schedule="balanced") if texts else ""
+            depths = merge_depths(len(leaves), schedule="balanced") if leaves else []
             for leaf_idx, leaf in enumerate(leaves):
                 score = getattr(leaf, "score", None)
                 if score is None:
+                    score = getattr(leaf, "label", None)
+                if score is None or isinstance(score, (Mapping, bool)):
                     continue
-                # Score the leaf object itself so predict_fns that read leaf
-                # attributes/metadata see the real unit, not a text proxy.
+                try:
+                    gold_val = float(score)
+                except (TypeError, ValueError):
+                    continue
                 leaf_predictions = self.family.score_roots_with_f(
-                    f=self._f, g=self._g, trees=[leaf]
+                    f=self._f, g=None, trees=[leaf]
                 )
                 prediction = leaf_predictions[0] if leaf_predictions else None
-                if prediction is None:
+                if prediction is None or isinstance(prediction, Mapping):
                     continue
-                loss = float((float(prediction) - float(score)) ** 2)
+                loss = float((float(prediction) - gold_val) ** 2)
                 rows.append(
                     LocalLawAuditRow(
                         row_id=f"{tree_id}:leaf:{leaf_idx}",
@@ -320,7 +1381,12 @@ class _PromptedTextStatistic:
                 )
             composed = self.readout(state) if str(state).strip() else None
             direct = self.predict_tree(tree)
-            if composed is not None and direct is not None:
+            if (
+                composed is not None
+                and direct is not None
+                and not isinstance(composed, Mapping)
+                and not isinstance(direct, Mapping)
+            ):
                 loss = float((float(composed) - float(direct)) ** 2)
                 rows.append(
                     LocalLawAuditRow(
@@ -342,25 +1408,129 @@ class _PromptedTextStatistic:
                 )
         return tuple(rows)
 
+    def _rows_from_realized_traces(
+        self,
+        traces: Sequence[TreeExecutionTrace],
+        trees: Sequence[Any],
+        base_metadata: Mapping[str, Any],
+    ) -> tuple[LocalLawAuditRow, ...]:
+        from treepo.tree import TreeRecord
+
+        rows: list[LocalLawAuditRow] = []
+        target_names = self.family._target_names()
+        for trace, raw_tree in zip(traces, trees):
+            record = raw_tree if isinstance(raw_tree, TreeRecord) else None
+            node_lookup = {str(n.node_id): n for n in record.nodes} if record is not None else {}
+            for node in trace.nodes:
+                if node.call_kind in {"leaf", "flat_summary", "leaf_readout"}:
+                    law_kind = LawKind.C1_LEAF
+                elif node.call_kind == "recompress":
+                    law_kind = LawKind.C2_IDEMPOTENCE
+                else:
+                    law_kind = LawKind.C3_MERGE
+
+                # Exact additive merge carries exact (Delta, M) predictions at every node.
+                pred_val: Any = None
+                if node.bypass == "exact_additive_merge" or (
+                    node.text_summary.startswith("{") and '"rile"' in node.text_summary
+                ):
+                    dm = parse_delta_mass_json(node.text_summary)
+                    if dm is not None and dm["mass"] > 0.0:
+                        pred_val = 100.0 * dm["delta"] / dm["mass"]
+                elif node.is_root:
+                    pred_val = trace.prediction
+
+                src = node_lookup.get(node.node_id)
+                gold_val: Any = None
+                if src is not None:
+                    gold_val = src.label
+                    if gold_val is None and isinstance(src.metadata, Mapping):
+                        gold_val = src.metadata.get("score", src.metadata.get("true_rile"))
+                if gold_val is None and node.is_root and record is not None:
+                    gold_val = record.root_label
+
+                loss: float | None = None
+                if node.bypass == "exact_additive_merge":
+                    # Additive merge is exact by construction (zero C3 error).
+                    loss = 0.0
+                elif pred_val is not None and gold_val is not None:
+                    try:
+                        if target_names and isinstance(pred_val, Mapping) and isinstance(gold_val, Mapping):
+                            obs = [
+                                abs(float(pred_val[n]) - float(gold_val[n]))
+                                for n in target_names
+                                if pred_val.get(n) is not None and gold_val.get(n) is not None
+                            ]
+                            if obs:
+                                loss = float(sum(obs))
+                        elif not isinstance(pred_val, (Mapping, bool)) and not isinstance(gold_val, (Mapping, bool)):
+                            loss = float(abs(float(pred_val) - float(gold_val)))
+                    except (TypeError, ValueError):
+                        loss = None
+
+                if loss is None:
+                    continue
+                rows.append(
+                    LocalLawAuditRow(
+                        row_id=f"{trace.tree_id}:{node.node_id}:{law_kind.value}",
+                        law_kind=law_kind,
+                        proxy_loss=loss,
+                        oracle_loss=loss,
+                        observed=True,
+                        propensity=1.0,
+                        depth=int(node.depth),
+                        metadata={
+                            **base_metadata,
+                            "tree_id": trace.tree_id,
+                            "node_id": node.node_id,
+                            "is_root": node.is_root,
+                            "call_kind": node.call_kind,
+                            "bypass": node.bypass,
+                            "evidence_kind": (
+                                "exact_additive_merge"
+                                if node.bypass == "exact_additive_merge"
+                                else "readout_proxy"
+                            ),
+                            "semantic_scope": "realized_call",
+                            "universal_relational_law": False,
+                        },
+                    )
+                )
+        return tuple(rows)
+
+
+def export_tree_states(
+    family: PromptedLLMFamily,
+    trees: Sequence[Any],
+    *,
+    f: Any = None,
+    g: Any = None,
+) -> list[dict[str, Any]]:
+    """Run ``family`` over ``trees`` and return serialized ``TreeExecutionTrace`` dicts."""
+
+    family.score_roots_with_f(f=f, g=g, trees=trees)
+    return family.last_eval_traces()
+
 
 class _TextOnlyTree:
     """Present composed text as a tree-like value for prompt rendering."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, metadata: Mapping[str, Any] | None = None) -> None:
         self.text = str(text)
-        self.metadata: dict[str, Any] = {}
+        self.metadata: dict[str, Any] = dict(metadata or {}) if isinstance(metadata, Mapping) else {}
+
+
+def _is_identity_g(artifact: Any) -> bool:
+    if not isinstance(artifact, Mapping):
+        return False
+    return (
+        str(artifact.get("kind") or "") == "treepo_identity_g"
+        or str(artifact.get("g_mode") or "").lower() == "identity"
+        or str(artifact.get("operator") or "").lower() == "identity"
+    )
 
 
 def _select_kwargs(predict_fn: PredictFn, available: Mapping[str, Any]) -> dict[str, Any]:
-    """Pick the ``available`` arguments a ``predict_fn`` actually accepts.
-
-    Detection is signature-based, so a ``TypeError`` raised inside the callable
-    propagates to the caller. A callable with ``**kwargs`` receives every
-    available argument; otherwise only its named parameters (``prompt``,
-    ``tree``, ``messages``, ``config``) are forwarded. When the signature
-    cannot be introspected (e.g. a builtin/C callable), the callable receives
-    the ``prompt``-only contract.
-    """
     try:
         params = inspect.signature(predict_fn).parameters
     except (TypeError, ValueError):
@@ -378,18 +1548,75 @@ def _select_kwargs(predict_fn: PredictFn, available: Mapping[str, Any]) -> dict[
 
 
 def build_llm_family(backend_config: Mapping[str, Any]) -> PromptedLLMFamily:
+    # Preserve the canonical singleton lift for K=1 on family="llm": when
+    # treepo.fit injects a width-1 target catalog and the caller did not ask
+    # for per_target_section readout, keep scalar config identical so scalar
+    # outputs and artifacts are invariant under singleton lifting, while K>1
+    # shared multi-dimension trees (e.g. 6-dim Benoit) consume target_names natively.
+    effective_backend = dict(backend_config or {})
+    raw_names = effective_backend.get("target_names")
+    readout_mode = str(effective_backend.get("f_readout_mode") or "joint_json").strip().lower()
+    if (
+        raw_names is not None
+        and len(tuple(raw_names)) == 1
+        and readout_mode != "per_target_section"
+        and not isinstance(effective_backend.get("llm_config"), Mapping)
+    ):
+        for key in ("target_names", "target_oracle_ids", "target_dim"):
+            effective_backend.pop(key, None)
     config = coerce_family_config(
         PromptedLLMFamilyConfig,
-        backend_config,
+        effective_backend,
         nested_key="llm_config",
         aliases={"base_url": "api_base"},
     )
-    predict_fn = resolve_prompted_predict_fn(
+    predict_fn, chat_client = resolve_prompted_client_and_predict_fn(
         config,
         backend_config,
         family_name="llm",
     )
-    return PromptedLLMFamily(config=config, predict_fn=predict_fn)
+    return PromptedLLMFamily(
+        config=config,
+        predict_fn=predict_fn,
+        chat_client=chat_client,
+        token_count_fn=backend_config.get("token_count_fn"),
+    )
+
+
+def resolve_prompted_client_and_predict_fn(
+    config: PromptedLLMFamilyConfig,
+    backend_config: Mapping[str, Any],
+    *,
+    family_name: str,
+) -> tuple[PredictFn | None, Any | None]:
+    """Resolve both a callable ``predict_fn`` and optional ``chat_client``."""
+
+    predict_fn = backend_config.get("predict_fn")
+    if predict_fn is not None and not callable(predict_fn):
+        raise TypeError(f"{family_name} predict_fn must be callable")
+    chat_client = backend_config.get("chat_client")
+    if predict_fn is None and chat_client is not None:
+        predict_fn = _chat_client_predict_fn(chat_client)
+    if predict_fn is None and (config.api_base or config.api_bases):
+        from treepo.llm import build_chat_client
+
+        client = build_chat_client(
+            api_base=config.api_base,
+            api_bases=config.api_bases or None,
+            model=config.model,
+            api_key=config.api_key,
+            timeout_seconds=config.timeout_seconds,
+            session=backend_config.get("session"),
+            verify_model=config.verify_model,
+            default_temperature=config.temperature,
+            default_max_tokens=config.max_tokens,
+            default_extra_body=config.default_extra_body or None,
+            max_retries=config.max_retries,
+            retry_backoff_seconds=config.retry_backoff_seconds,
+        )
+        chat_client = client
+        predict_fn = client.predict_text
+    return predict_fn, chat_client
 
 
 def resolve_prompted_predict_fn(
@@ -398,32 +1625,13 @@ def resolve_prompted_predict_fn(
     *,
     family_name: str,
 ) -> PredictFn | None:
-    """Resolve a prompt family's predictor the same way for every route.
+    """Resolve a prompt family's predictor the same way for every route."""
 
-    Precedence: explicit ``predict_fn``, then an injected ``chat_client``,
-    then an OpenAI-compatible client auto-built from ``api_base``.
-    """
-
-    predict_fn = backend_config.get("predict_fn")
-    if predict_fn is not None and not callable(predict_fn):
-        raise TypeError(f"{family_name} predict_fn must be callable")
-    chat_client = backend_config.get("chat_client")
-    if predict_fn is None and chat_client is not None:
-        predict_fn = _chat_client_predict_fn(chat_client)
-    if predict_fn is None and config.api_base:
-        from treepo.llm import build_chat_client
-
-        client = build_chat_client(
-            api_base=config.api_base,
-            model=config.model,
-            api_key=config.api_key,
-            timeout_seconds=config.timeout_seconds,
-            session=backend_config.get("session"),
-            verify_model=config.verify_model,
-            default_temperature=config.temperature,
-            default_max_tokens=config.max_tokens,
-        )
-        predict_fn = client.predict_text
+    predict_fn, _client = resolve_prompted_client_and_predict_fn(
+        config,
+        backend_config,
+        family_name=family_name,
+    )
     return predict_fn
 
 
@@ -524,8 +1732,20 @@ def _tree_text(tree: Any) -> str:
 
 
 __all__ = [
+    "FIXED_OPERATOR_CHUNK_AND_AVERAGE",
+    "FIXED_OPERATOR_EXACT_ADDITIVE_MERGE",
+    "FIXED_OPERATOR_PROMPTED_CTREE",
+    "META_REFUSAL_RE",
+    "NO_MENTION_SENTINEL",
     "PredictFn",
     "PromptedLLMFamily",
     "PromptedLLMFamilyConfig",
+    "RolePromptPolicy",
     "build_llm_family",
+    "chunk_and_average_no_merge_g_artifact",
+    "exact_additive_merge_g_artifact",
+    "export_tree_states",
+    "prompted_ctree_g_artifact",
+    "resolve_prompted_client_and_predict_fn",
+    "resolve_prompted_predict_fn",
 ]

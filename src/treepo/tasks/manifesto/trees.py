@@ -16,7 +16,7 @@ from treepo.tasks.manifesto.documents import (
 )
 from treepo.tasks.manifesto.rile import clamp_rile
 from treepo.tasks.manifesto.state import manifesto_policy_state_from_leaf
-from treepo.tree import TreeNode, TreeRecord
+from treepo.tree import TreeNode, TreeRecord, build_balanced_tree_record
 
 
 def make_manifesto_replication_trees(
@@ -66,8 +66,17 @@ def make_manifesto_replication_trees(
     return trees
 
 
-def manifesto_tree_records(trees: Sequence[ManifestoReplicationTree]) -> list[TreeRecord]:
-    """Convert Manifesto fixtures into canonical ``TreeRecord`` artifacts."""
+def manifesto_tree_records(
+    trees: Sequence[ManifestoReplicationTree],
+    *,
+    binary_topology: bool = False,
+) -> list[TreeRecord]:
+    """Convert Manifesto fixtures into canonical ``TreeRecord`` artifacts.
+
+    When ``binary_topology=True``, constructs an explicit canonical balanced
+    binary tree (``2L - 1`` nodes) via :func:`treepo.tree.build_balanced_tree_record`
+    so trees with ``L >= 3`` leaves pass ``treepo.fit()`` topology validation.
+    """
 
     records: list[TreeRecord] = []
     for tree in trees or ():
@@ -95,6 +104,50 @@ def manifesto_tree_records(trees: Sequence[ManifestoReplicationTree]) -> list[Tr
                     },
                 )
             )
+        if binary_topology and leaves:
+            doc_root_label = root_label(tree)
+
+            def _merge_weight(node: TreeNode) -> float:
+                return float((node.metadata or {}).get("weight") or 1.0)
+
+            def _merge_label(left: TreeNode, right: TreeNode, _lvl: int, _pos: int) -> float | None:
+                lw = _merge_weight(left)
+                rw = _merge_weight(right)
+                if left.label is not None and right.label is not None and (lw + rw) > 0.0:
+                    return float((float(left.label) * lw + float(right.label) * rw) / (lw + rw))
+                if left.label is not None:
+                    return float(left.label)
+                if right.label is not None:
+                    return float(right.label)
+                return None
+
+            def _merge_meta(
+                left: TreeNode, right: TreeNode, _lvl: int, _pos: int
+            ) -> dict[str, Any]:
+                lw = _merge_weight(left)
+                rw = _merge_weight(right)
+                merged_score = _merge_label(left, right, _lvl, _pos)
+                return {
+                    "doc_id": str(tree.doc_id),
+                    "weight": lw + rw,
+                    "score": merged_score,
+                }
+
+            records.append(
+                build_balanced_tree_record(
+                    tree_id=str(tree.doc_id),
+                    doc_id=str(tree.doc_id),
+                    leaves=leaves,
+                    text=str(tree.text),
+                    root_label=doc_root_label,
+                    metadata=dict(tree.metadata or {}),
+                    merge_label_fn=_merge_label,
+                    merge_metadata_fn=_merge_meta,
+                    root_node_id="root",
+                    join_text=" ",
+                )
+            )
+            continue
         # The record stores observation granularity: leaves plus a root, with
         # parent_id edges carrying the topology. The binary child-id slots are
         # filled only when they describe the whole tree (one or two leaves);
