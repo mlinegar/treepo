@@ -23,17 +23,18 @@ result = treepo.fit(
 )
 ```
 
-The built-in families are:
+The eight built-in families are:
 
 | Family | Purpose |
 |---|---|
 | `oracle` | Wraps built-in oracle scorers as a `FamilyRuntime`. |
 | `learnable_constant` | Tiny deterministic trainable baseline for package tests and API smoke. |
 | `classical_sketch` | Exact classical sketch adapters (e.g. HLL) as a composable-statistic family. |
-| `neural_operator` | Generic neural-operator root-score scorer over embedded leaf sequences; supports `operator_kind="fno"`, `operator_kind="tfno"`, `operator_kind="uno"`, and the local `operator_kind="conv1d"` baseline. |
+| `sklearn_lda` | Lightweight scikit-learn Latent Dirichlet Allocation baseline family (requires `treepo[lda]`). |
+| `neural_operator` | Generic neural-operator root-score scorer over embedded leaf sequences; supports `operator_kind="fno"`, `operator_kind="tfno"`, `operator_kind="uno"`, and the local `operator_kind="conv1d"` baseline (requires `treepo[torch]`). |
 | `fno` | Concrete FNO route over the shared neural-operator runtime. Use `family="neural_operator"` when selecting a non-FNO operator kind explicitly. |
-| `llm` | Provider-neutral inference/artifact wrapper. Pass `api_base` for OpenAI-compatible servers such as vLLM/SGLang, or `predict_fn` for direct runtimes such as Transformers; it does not optimize `g`. |
-| `dspy` | Provider-neutral optimizer-backed prompt-program family. Pass a non-disabled `optimizer` and `lm_config`; optional `f_program`/legacy `dspy_program` and `g_program` override the default joint-vector programs. |
+| `llm` | Provider-neutral pure-LLM execution runtime supporting `g_mode="identity"` and fixed C-Tree operators (`prompted_ctree_g_artifact`, `exact_additive_merge_g_artifact`, `chunk_and_average_no_merge_g_artifact`), multi-target `K>1` (`root_target_partial`, `f_readout_mode="per_target_section"`), `RolePromptPolicy`, `no_mention_sentinel`, `META_REFUSAL_RE`, explicit `truncation_policy`, `max_concurrency`, `api_bases`, and `default_extra_body`. Pass `api_base`/`api_bases` for OpenAI-compatible servers such as vLLM/SGLang, or `predict_fn` for direct runtimes such as Transformers; it does not optimize `g`. |
+| `dspy` | Provider-neutral optimizer-backed prompt-program family supporting joint-vector `f` and shared `g` compilation, `f_mode="frozen"`, `local_law_weight > 0` (C1/C2/C3 weighted compilation), `root_target_partial` / `node_target_partial`, label-only `g` training (`require_g_reference_state=False`), `gold_fraction` enforcement via `supervised_node_units`, thread-safe `dspy.context(lm=lm)`, and real `TokenUsage` telemetry. Pass a non-disabled `optimizer` and `lm_config`; optional `f_program`/legacy `dspy_program` and `g_program` override the default joint-vector programs. |
 
 The built-in oracles are:
 
@@ -117,12 +118,37 @@ or other analytic rollup is the explicit `fixed` case and is scientifically
 distinct from learned composition. Application-level chunking or merge calls
 make the route `ctree_recursive`/segmented even if the source span is complete.
 
-The generic provider-neutral `llm` family supplies direct scoring and a fixed
-text-state/concatenation surface; it does not optimize `g`. The
-optimizer-backed `dspy` family learns joint `f` and, on learned C-Tree paths,
-one shared `g` throughout the fold. Optional `f_program`/legacy
-`dspy_program` and `g_program` adapters override the default programs. The
-result reports learning only after a realized update. At
+The generic provider-neutral `llm` family executes direct scoring
+(`g_mode="identity"`) and fixed pure-LLM C-Tree operators (`g_mode="fixed"`
+with `prompted_ctree_g_artifact`, `exact_additive_merge_g_artifact`, or
+`chunk_and_average_no_merge_g_artifact`) over the shared `_llm_tree` engine:
+role-explicit prompts (`RolePromptPolicy`), lossless `no_mention_sentinel`
+merge bypass, runtime meta-refusal detection and corrective retry
+(`META_REFUSAL_RE`), explicit `truncation_policy` (`"error"`,
+`"skip_overflow"`, `"explicit_prefix"`), multi-port `api_bases`,
+`default_extra_body` (e.g., `{"chat_template_kwargs": {"enable_thinking": False}}`),
+and deadlock-free DAG concurrency (`max_concurrency`). It supports multi-target
+`K>1` shared trees (`target_names`, `root_target_partial=True`,
+`f_readout_mode="per_target_section"`) and persists `tree_traces/` and
+`audit_records/`, while never optimizing `g`.
+
+The optimizer-backed `dspy` family learns joint `f` and, on learned C-Tree
+paths, one shared `g` throughout the fold. Optional `f_program`/legacy
+`dspy_program` and `g_program` adapters override the default programs. Key
+capabilities include:
+
+- `f_mode="frozen"` (skips odd `train_f` iterations while still compiling `g`
+  against a frozen scorer `f`);
+- `local_law_weight > 0` (`configure_objective` translates `local_law_weight`,
+  `root_share`, `leaf_preservation`, `merge_preservation`,
+  `on_range_idempotence`, and `gamma_depth` into the DSPy compiler metric);
+- label-only `g` training (`require_g_reference_state=False`) with custom
+  `g_metric` and `gold_fraction` enforcement via `supervised_node_units`;
+- thread-safe per-call `dspy.context(lm=lm)` execution (never mutating global
+  `dspy.configure`), `extra_body` / `enable_thinking=False` forwarding, and
+  real `TokenUsage` telemetry plus refusal retries.
+
+The result reports learning only after a realized update. At
 `supervision_level="default"`, DSPy preserves its node-wide
 `root_weight=leaf_weight=merge_weight=1`; named supervision levels use the
 same `treepo.fit(...)` grid surface as the neural-operator families.
@@ -131,11 +157,11 @@ The paired Semantic-Forest grid uses `max_iterations=3` on its recursive
 learned source cells, so they train `f -> g -> f`. Both singleton views execute
 iteration zero: no optimizer slot runs, although their declared `g` still runs
 during evaluation. Its learned DSPy backend sets
-`f` update may therefore use supplied reference states before a learned `g`
-exists, and the final `f` update consumes states generated by the current
-shared `g`. `f_record_source="gold_state"` remains an explicit ablation that
-keeps both `f` updates on reference/gold states; it is not the learned-grid
-default.
+`f_record_source="generated_when_available"`: the first `f` update may
+therefore use supplied reference states before a learned `g` exists, and the
+final `f` update consumes states generated by the current shared `g`.
+`f_record_source="gold_state"` remains an explicit ablation that keeps both `f`
+updates on reference/gold states; it is not the learned-grid default.
 
 This representation axis is orthogonal to target width. `K=1`, `K=3`, and
 `K=57` use one ordered `oracle_targets` catalog, exact named-vector
@@ -173,9 +199,16 @@ DSPy keeps its node-wide 1/1/1 family default.
 |---|---|---|---|
 | `doc_gold_n` | `int \| None` | `None` | How many documents contribute gold document-level labels. Drawn from one per-seed permutation and taken as a prefix, so cells at increasing `n` are nested (`25 ⊂ 50 ⊂ 100`) and the selected ids are pinned/persisted. `None` uses all documents. |
 | `root_observed_doc_ids` | `sequence[str] \| None` | `None` | Opt-in independent root-observation mask. `None` preserves historical `doc_gold_n` training-pool subsetting. An explicit sequence (including empty) retains the complete training pool for local supervision and allows root loss only on those document ids. If `doc_gold_n` is also set, it must equal the sequence length. Currently supported by the neural-operator/FNO families. |
-| `local_label_mix` | `"none" \| "gold_fraction" \| "llm_distilled"` | `"none"` | Node-level supervision. `none` = root-only. `gold_fraction` keeps gold node labels on a deterministic `p`-fraction of nodes (pinned per seed). `llm_distilled` routes to a cached-teacher node source. |
+| `local_label_mix` | `"none" \| "gold_fraction" \| "llm_distilled" \| "pre_attached"` | `"none"` | Node-level supervision. `none` = root-only. `gold_fraction` keeps gold node labels on a deterministic `p`-fraction of nodes (pinned per seed). `llm_distilled` loads cached teacher node rows from `distilled_labels_path` (via `treepo.distilled`) or queries `node_oracle_predictor`. `pre_attached` consumes node labels already attached on the input `TreeRecord`s and logs provenance in `cost.label_cost`. |
 | `gold_fraction_p` | `float` | `1.0` | Kept-node fraction for `gold_fraction` (in `[0, 1]`). |
-| `distilled_labels_path` | `str \| None` | `None` | Cached `teacher_node_rows.jsonl` source for `llm_distilled`. Absent one, supply a callable in `backend_config["node_oracle_predictor"]` (or `["predict_fn"]`); otherwise `fit()` errors naming what to configure. The cached-jsonl loader itself is Phase 2. |
+| `distilled_labels_path` | `str \| None` | `None` | Cached `teacher_node_rows.jsonl` source for `llm_distilled` (loaded via `treepo.distilled` / `treepo.methods._distilled`). Absent one, supply a callable in `backend_config["node_oracle_predictor"]` (or `["predict_fn"]`); otherwise `fit()` errors naming what to configure. |
+| `supervision_level` | `str` | `"default"` | Named supervision preset (`"default"`, `"root_only"`, `"root_plus_leaves"`, `"full_tree"`, etc.) resolving role weights. |
+| `root_weight`, `leaf_weight`, `merge_weight` | `float \| None` | `None` | Explicit per-role training weights overriding `supervision_level` defaults. |
+| `local_law_weight` | `float \| None` | `None` | Top-level scalar weight for local-law supervision (forwarded into both neural-operator/FNO objectives and DSPy `configure_objective`). |
+| `g_mode` | `"identity" \| "fixed" \| "learned"` | inferred | Configured state-operator mode (`identity` direct singleton, `fixed` deterministic/prompted control, or `learned` shared `g`). |
+| `f_mode` | `"learned" \| "frozen"` | `"learned"` | Controls whether odd `train_f` iterations run (`"learned"`) or are skipped against a frozen reader (`"frozen"`). |
+| `oracle_targets` | `sequence[OracleTargetSpec] \| None` | `None` | Ordered target-vector catalog for joint multi-target (`K >= 1`) Semantic Forest fits. |
+| `artifact_alignment` / `artifact_source` | `mapping \| FitResult \| None` | `None` | Constructs evaluation-only aligned views (`max_iterations=0`) reusing exact source `f` and either source `g` or canonical identity `g`. |
 | `seed` | `int` | `0` | One seed per `fit()` call; drives every pinned selection and seeds the backend when unset. |
 
 ```python

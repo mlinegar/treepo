@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+- **Core-light structure-aware chunking (`treepo.chunking`):** added
+  `chunk_document`, `chunk_documents_batch`, `chunk_to_tree_record`,
+  `chunk_batch_to_tree_records`, `ChunkingConfig`, `BoundaryLevel`,
+  `StructuralIndex`, and `TokenOffsetIndex`, supporting four deterministic
+  label-free algorithms (`balanced_dp` Knuth--Plass default, `greedy_hierarchy`,
+  `structure_aligned`, `lexical_cohesion`), exact char-for-char lossless
+  reconstruction when `overlap == 0`, `atomic_spans`, and single-pass duck-typed
+  Hugging Face Rust / `tiktoken` offset indexing with zero heavy top-level
+  imports (`docs/chunking.md`).
+- **Core-light Audit 1 & Audit 2 statistical inference (`treepo.audit`,
+  `treepo.dsl`, `treepo._math_stats`):**
+  - `treepo.audit`: exact pathwise first-exit indicators
+    (`compute_first_exit_indicators`), Horvitz--Thompson call-audit totals with
+    uncovered-call bias diagnostics (`ht_document_failure_total`),
+    `sample_tree_call_audit`, finite-sample UCLs (`clopper_pearson_upper`,
+    `detection_ucl`, `hoeffding_ucl`, `empirical_bernstein_ucl`,
+    `wsr_betting_ucl` with optional finite-population `population_size`,
+    `zero_failure_minimax_floor`), and `cross_tree_disagreement_bound`.
+  - `treepo.dsl`: `difference_estimate_srswor`, `subgroup_contrast_srswor`,
+    `power_tuned_ppi_srswor` (with finite-population-exact leave-training-fold-out
+    cross-fit centering), `allocate_disagreement_strata`,
+    `stratified_difference_estimate` (with optional per-stratum `power_tune`,
+    `crossfit`, and `clip_lambda`), `allocate_group_stratified_sample`,
+    `dsl_ols_regression` (Case A/B/Both, exact FWL fixed-effect $U$-statistic
+    via `fe_groups`, `non_psd_fallback="shrink_to_gold"`, and cluster-robust
+    sandwich SEs via `clusters=`), `gold_sample_size`, and `dsl_ppipp_estimate`.
+  - `treepo._math_stats`: zero-SciPy exact Normal, Beta, and Student-t quantiles
+    accelerated with Acklam + Halley, AS109 + Halley, Cornish--Fisher warm
+    starts, and bounded `@lru_cache`.
+- **Pure-LLM C-Tree engine & DSPy local-law / frozen-`f` compilation:**
+  - Added shared `treepo.methods._llm_tree` core supporting `prompted_ctree_g`,
+    `exact_additive_merge_g`, and `chunk_and_average_no_merge` fixed operators,
+    `RolePromptPolicy`, lossless `no_mention_sentinel` merge bypass,
+    `META_REFUSAL_RE` guard with bounded corrective retry, explicit
+    `truncation_policy`, `tree_traces/`, `audit_records/`, `llm_telemetry`,
+    explicit C2 `recompression_rounds` (`cost.resummary_ops.population="observed"`),
+    and deadlock-free DAG concurrency (`execute_llm_trees` with `queue.SimpleQueue`).
+  - Added `treepo.predict(...)` and `FitResult.scores` for zero-update frozen
+    inference; added `f_mode="frozen"`, `local_law_weight` objective forwarding,
+    `root_target_partial` / `node_target_partial`, label-only `g` training,
+    thread-safe `dspy.context(lm=lm)`, and multi-port `api_bases` +
+    `default_extra_body` + `ChatCompletionResult` on `OpenAICompatibleChatClient`.
+- **Canonical schedules, bundles, and families:**
+  - Unified binary merge topology under `treepo.schedule` and
+    `treepo.tree.build_balanced_tree_record` (exact `2L - 1` nodes, odd-carry
+    without fake unary nodes).
+  - Added `treepo.bundles.register_bundle_reader`, `record_from_tree_row`,
+    `leaf_rollup_report`, and the `official_v4` CMP code-convention refusal gate.
+  - Added `sklearn_lda` as the 8th built-in family and split optional stacks
+    into 8 extras (`torch`, `lda`, `hf`, `bench`, `sketches`, `llm`, `dspy`,
+    `all`) over a slim `numpy`-only base install.
+- **Algorithmic hot-path optimizations:** replaced 80/96-step quantile bisection
+  in `_math_stats`, replaced $O(m_g^2)$ FWL pairwise matrices with exact
+  $O(n k^2)$ algebraic identities in `dsl.py`, replaced 64-step bisection in
+  `wsr_betting_ucl` with Brent's method + unique-value compression, replaced
+  `json.dumps`/`json.loads` in `validate_json_object` and `typing.Mapping` in
+  `common.jsonable`, switched `execute_llm_trees` from `wait(FIRST_COMPLETED)`
+  to `queue.SimpleQueue`, fused `audit_local_laws` into a single pass, and
+  eliminated $O(N^2)$ scans in `tree.py` and `viz.py`.
 - Every representation executes `f(reduce_g(T))`; `full_doc_direct`
   materializes the package-owned identity equation `g(x)=x` instead of
   bypassing `g`.

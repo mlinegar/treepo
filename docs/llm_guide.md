@@ -1,6 +1,6 @@
 # LLM Guide For treepo
 
-Last audited: 2026-07-02.
+Last audited: 2026-12-12.
 
 This guide is for LLM/code agents working in the standalone `treepo` package. It is the operational companion to `README.md`, `docs/architecture.md`, `docs/boundary.md`, and `docs/training_defaults.md`.
 
@@ -22,20 +22,28 @@ Downstream workspaces own large datasets, model-serving fleets, concrete DSPy pr
 
 | Path | Role |
 | --- | --- |
-| `src/treepo/__init__.py` | Lazy public exports. Keep top-level import light. |
-| `src/treepo/learning.py` | Package-level `treepo.fit(...)` wrapper. |
-| `src/treepo/methods/contracts.py` | Stable fit and family contracts. |
+| `src/treepo/__init__.py` | Lazy public exports (26 symbols). Keep top-level import light. |
+| `src/treepo/learning.py` | Package-level `treepo.fit(...)`, `treepo.predict(...)`, and `treepo.align_model_artifacts(...)`. |
+| `src/treepo/chunking.py` | Core-light structure-aware lossless chunking (`balanced_dp`, `greedy_hierarchy`, `structure_aligned`, `lexical_cohesion`) and `TreeRecord` bridging (`docs/chunking.md`). |
+| `src/treepo/audit.py` | Core-light Audit 1 call-level first-exit accounting, HT totals, finite-sample UCLs, cross-tree disagreement lower bound, and `sample_tree_call_audit` (`docs/audit_and_dsl.md`). |
+| `src/treepo/dsl.py` | Core-light Audit 2 SRSWOR/stratified DSL, cross-fit PPI++, FWL/clustered OLS, and gold sample-size calculator (`docs/audit_and_dsl.md`). |
+| `src/treepo/_math_stats.py` | Pure-Python exact Normal, Beta, and Student-t quantiles (zero SciPy dependency). |
+| `src/treepo/methods/contracts.py` | Stable fit and family contracts (`CTreePOLearningSpec`, `FitResult.scores`, `f_mode`). |
 | `src/treepo/methods/learning.py` | Single internal fit loop over a `FamilyRuntime`. |
-| `src/treepo/methods/families.py` | Small built-in family registry and extension boundary. |
+| `src/treepo/methods/families.py` | Built-in 8-family registry and extension boundary. |
 | `src/treepo/methods/runtime.py` | Alternating f/g runtime and split metrics. |
+| `src/treepo/methods/_llm_tree.py` | Shared stdlib-only pure-LLM C-Tree execution core imported by `methods/llm.py` and `methods/_dspy_optimizer.py`. |
 | `src/treepo/local_law.py` | Canonical C1/C2/C3 row arithmetic and audit summaries. |
 | `src/treepo/state.py` | `TaskState` and JSON conversion helpers. |
-| `src/treepo/tree.py` | Minimal `TreeNode` / `TreeRecord` artifact shape. |
+| `src/treepo/tree.py` | Minimal `TreeNode` / `TreeRecord` artifact shape and `build_balanced_tree_record`. |
+| `src/treepo/schedule.py` | Canonical binary merge schedule (`merge_order`, `merge_children`, `merge_depths`, `fold`). |
+| `src/treepo/bundles.py` | Task-agnostic labeled-tree bundle loader, `register_bundle_reader`, `official_v4` CMP gate, and `leaf_rollup_report`. |
 | `src/treepo/statistic.py` | Public composable statistic protocol. |
 | `src/treepo/evidence.py` | Unified evidence artifact builder. |
+| `src/treepo/viz.py` | Standalone expandable-tree HTML visualization (`write_tree_visualization_html`). |
 | `src/treepo/finetune.py` | Trainer-neutral embedding and LLM fine-tuning views. |
 | `src/treepo/bench/` | `treepo-bench` runner, benchmark config IO, checks. |
-| `src/treepo/llm/` | Optional client-side LLM and embedding helpers; the deploying package owns server orchestration. |
+| `src/treepo/llm/` | Optional client-side LLM and embedding helpers (`OpenAICompatibleChatClient`, `ChatCompletionResult`, `TokenUsage`); the deploying package owns server orchestration. |
 | `src/treepo/training/` | Torch tensor layer over `treepo.local_law` training rows. |
 | `src/treepo/tasks/manifesto/` | Small Manifesto/RILE fixture/state helpers. |
 | `examples/` | Small runnable examples only. |
@@ -76,17 +84,17 @@ result = treepo.fit(
 
 The path is:
 
-1. `treepo.fit(...)` normalizes a mapping into `FitConfig`.
-2. `treepo.methods.contracts.CTreePOLearningSpec` receives the public spec.
-3. `treepo.methods.families.resolve_family(...)` builds a `FamilyRuntime`, unless `backend_config["family_runtime"]` injects one for tests or downstream adapters.
-4. `treepo.methods._grid_axes.apply_grid_axes(...)` pins the `doc_gold_n` document subset and resolves the `local_label_mix` node-label source before training (see `docs/training_defaults.md` for the axis surface and defaults).
-5. `treepo.methods.runtime.run_alternating_family(...)` executes the declared
-   fit ladder and evaluates splits. A direct singleton fits `f`. Every
-   nonidentity C-Tree trains at most one shared `g`; `reduce_g` merely applies
-   that same artifact recursively. The result calls `g` learned only after a
-   realized update and calls composition supported only when the run exercised
-   internal calls.
-6. `treepo.methods._fit_result.build_result(...)` writes manifests, prediction rows, preference exports, statistics, evidence, and the persisted `grid_axes` provenance (pinned selected doc ids / node units, mix, seed).
+1. `treepo.fit(...)` normalizes a mapping and constructs `treepo.methods.contracts.CTreePOLearningSpec.from_mapping(spec)` directly (`treepo.predict(...)` wraps `fit(...)` + `align_model_artifacts(...)` with `max_iterations=0` and strips training-only supervision keys).
+2. `treepo.methods.families.resolve_family(...)` builds a `FamilyRuntime`, unless `backend_config["family_runtime"]` injects one for tests or downstream adapters.
+3. `treepo.methods._grid_axes.apply_grid_axes(...)` pins the `doc_gold_n` document subset and resolves the `local_label_mix` node-label source (`none` | `gold_fraction` | `llm_distilled` | `pre_attached`) before training (see `docs/training_defaults.md` for the axis surface and defaults).
+4. `treepo.methods.runtime.run_alternating_family(...)` executes the declared
+   fit ladder and evaluates splits (respecting `f_mode="frozen"` to skip odd
+   `train_f` updates when compiling `g` against a frozen reader). A direct
+   singleton fits `f`. Every nonidentity C-Tree trains at most one shared `g`;
+   `reduce_g` merely applies that same artifact recursively. The result calls
+   `g` learned only after a realized update and calls composition supported
+   only when the run exercised internal calls.
+5. `treepo.methods._fit_result.build_result(...)` writes manifests, `results.json`, prediction rows, `tree_traces/`, `audit_records/`, `llm_telemetry`, preference exports, statistics, evidence, and the persisted `grid_axes` provenance (pinned selected doc ids / node units, mix, seed), and exposes `FitResult.scores`.
 
 If `oracle_targets` is present, its ordered records define the names and
 oracle provenance of one dense joint target vector. Steps 2--6 still run once:
@@ -144,16 +152,26 @@ authoritative. A direct legacy artifact return is treated conservatively, so
 an equal/no-op artifact does not become evidence of learned composition.
 
 The provider-neutral language families have distinct capabilities. `llm`
-provides root inference, artifact plumbing, and a fixed text
-extraction/concatenation statistic; it does not optimize `g`, and an
-artifact-only `train_g(...)` call is not an update. `dspy` is optimizer-backed:
-it learns joint `f` and one shared `g` program from role-tagged leaf/merge
-examples. `dspy_program` remains the legacy `f_program` alias; an explicit
-`g_program` override still denotes the sole program used throughout the fold.
-A learned claim requires `GTrainOutcome(update_performed=True)` and the
-corresponding realized role support.
+executes direct scoring (`g_mode="identity"`) and fixed pure-LLM C-Tree
+operators (`prompted_ctree_g_artifact`, `exact_additive_merge_g_artifact`,
+`chunk_and_average_no_merge_g_artifact`) via `methods/_llm_tree.py` with
+`RolePromptPolicy`, lossless `no_mention_sentinel` merge bypass,
+`META_REFUSAL_RE` guard, explicit `truncation_policy`, multi-target `K>1`
+(`root_target_partial`, `f_readout_mode="per_target_section"`), and DAG
+concurrency; it does not optimize `g`, and an artifact-only `train_g(...)`
+call is not an update. `dspy` is optimizer-backed: it learns joint `f` (or
+holds `f_mode="frozen"`) and compiles one shared `g` program from role-tagged
+leaf/merge examples with optional `local_law_weight > 0` and label-only `g`
+support (`require_g_reference_state=False`). `dspy_program` remains the legacy
+`f_program` alias; an explicit `g_program` override still denotes the sole
+program used throughout the fold. A learned claim requires
+`GTrainOutcome(update_performed=True)` and the corresponding realized role
+support.
 
-Built-in family names are intentionally few: `oracle`, `learnable_constant`, `classical_sketch`, `neural_operator`, `fno`, `llm`, and `dspy`. Register application workflows from the owning downstream package; `treepo` keeps its family registry small and branch-free.
+Eight built-in family names are registered: `oracle`, `learnable_constant`,
+`classical_sketch`, `sklearn_lda`, `neural_operator`, `fno`, `llm`, and `dspy`.
+Register application workflows from the owning downstream package; `treepo`
+keeps its family registry small and branch-free.
 
 When adding a built-in family, it should be dependency-light, generally useful, small enough for package tests, and registered in `treepo.methods.families`. Put family-specific knobs in `backend_config`; keep the public fit shape stable.
 
@@ -217,14 +235,19 @@ private documents, prompt/DSPy campaigns, and locked-split orchestration stay
 downstream.
 
 Install `treepo[llm]` for OpenAI-compatible client helpers and
-`treepo[dspy]` for optimizer-backed DSPy compilation. The `llm` and `dspy`
-method families are provider-neutral. Use `api_base` for OpenAI-compatible endpoints such as vLLM, SGLang, hosted compatible APIs, TGI,
-or llama.cpp's OpenAI server. Use `predict_fn` for direct local `llm` runtimes
-such as Hugging Face Transformers pipelines, custom Python functions, or SDKs
-that do not expose `/v1`. DSPy uses `optimizer` plus `lm_config`; it can build
-default `f`/shared-`g` programs from the target schema or accept injected
-`f_program`/legacy `dspy_program` and `g_program` adapters. DSPy and
-model-serving libraries load only when code imports or runs them.
+`treepo[dspy]` for optimizer-backed DSPy compilation. `OpenAICompatibleChatClient`
+provides `api_bases` round-robin across multi-port vLLM/SGLang fleets,
+thread-local `requests.Session` connection pooling (`pool_size`), locked
+`/v1/models` resolution, bounded retries/backoff, `default_extra_body` (e.g.,
+`{"chat_template_kwargs": {"enable_thinking": False}}`), and structured
+`ChatCompletionResult` + `TokenUsage` + `usage_summary()`. Both `llm` and
+`dspy` share `methods/_llm_tree.py` (`RolePromptPolicy`, `META_REFUSAL_RE`,
+`no_mention_sentinel`, explicit `truncation_policy`, and `execute_llm_trees`
+DAG concurrency). DSPy execution uses thread-safe `dspy.context(lm=lm)`
+locally rather than mutating global `dspy.configure`. Use `predict_fn` for
+direct local `llm` runtimes such as Hugging Face Transformers pipelines or
+custom Python callables. DSPy and model-serving libraries load only when code
+imports or runs them.
 
 ## Examples Policy
 
@@ -271,6 +294,8 @@ Common focused checks:
 
 ```bash
 uv run pytest -q tests/test_package_layers.py tests/test_release_gates.py tests/test_unified_contracts.py
+uv run pytest -q tests/test_chunking.py tests/test_audit_and_dsl.py tests/test_openai_compatible_serving.py
+uv run pytest -q tests/methods/test_paper1_pure_llm.py tests/methods/test_paper1_pure_llm_runtime.py
 uv run pytest -q tests/methods/test_family_surface.py tests/methods/test_examples_smoke.py
 uv run pytest -q tests/bench/test_markov_runner.py tests/sketches/test_broad_classical_sketches.py
 ```
@@ -306,7 +331,9 @@ Before handing work back:
 
 - `README.md`: user-facing overview and quick start.
 - `docs/architecture.md`: layer and experiment-contract overview.
-- `docs/boundary.md`: package inclusion/exclusion policy.
+- `docs/boundary.md`: package inclusion/exclusion policy and extras.
+- `docs/chunking.md`: structure-aware lossless chunking and `TreeRecord` bridging (`treepo.chunking`).
+- `docs/audit_and_dsl.md`: Audit 1 first-exit auditing (`treepo.audit`) and Audit 2 DSL / PPI++ inference (`treepo.dsl`).
 - `docs/training_defaults.md`: fit defaults, built-in families, and extension boundary.
 - `docs/methods_module_layout.md`: internal `treepo.methods` decomposition convention.
 - `docs/evidence.md`: the per-run evidence artifact shape and semantics.

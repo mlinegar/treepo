@@ -131,11 +131,13 @@ larger tree would use internally, but the training support contains only the
 singleton call. It is not learned-composition evidence; that claim additionally
 requires the recursive path, realized internal calls, and suitable C3 evidence.
 
-The generic provider-neutral `llm` family exposes direct scoring and a fixed
-text-state/concatenation statistic; it does not optimize `g`. The
-optimizer-backed `dspy` family learns joint `f` and one shared `g` program over
-role-tagged leaf/merge examples. A learned singleton-summary or recursive
-forest still requires an explicit realized update outcome; recursive
+The generic provider-neutral `llm` family executes direct scoring
+(`g_mode="identity"`) and fixed pure-LLM C-Tree operators (`prompted_ctree_g`,
+`exact_additive_merge_g`, `chunk_and_average_no_merge`, including multi-target
+`K>1` shared trees) without optimizing `g`. The optimizer-backed `dspy` family
+learns joint `f` (or holds `f_mode="frozen"`) and compiles one shared `g`
+program over role-tagged leaf/merge examples. A learned singleton-summary or
+recursive forest still requires an explicit realized update outcome; recursive
 composition additionally requires merge-domain support.
 
 All target widths, including `K=1`, `K=3`, and `K=57`, use the same public
@@ -315,10 +317,10 @@ Pull back the scalar sufficiency relation and output metric along `iota`, while
 holding the state carrier, context family, constructor grammar, masks,
 weights, and sampling design fixed. Then C1, C2, full state-state C3, and
 `G_epsilon` are the scalar definitions proposition-for-proposition. Likewise,
-for the dense coordinate-mean loss,
+for the legacy coordinate-mean squared-error loss (`training_loss="coordinate_mean_mse"`),
 
 ```text
-L_1((y_hat), (y)) = (y_hat - y)^2.
+L_mse,1((y_hat), (y)) = (y_hat - y)^2.
 ```
 
 The same realized held-out frame therefore gives exactly the same scalar and
@@ -358,12 +360,20 @@ not covered by singleton conservativity merely because the oracle width is one.
 
 ## Dense Full-Vector MVP
 
-The first implementation deliberately uses **dense block supervision**. At an
-observed document root or node, every declared coordinate is present in one
-ordered vector; at an unobserved row, none of those oracle coordinates enters
-the loss. This all-or-none mask avoids pretending that a missing coordinate is
-an observed zero and gives every sampled unit one well-defined joint oracle
+The default training path uses **dense block supervision**. At an observed
+document root or node, every declared coordinate is present in one ordered
+vector; at an unobserved row, none of those oracle coordinates enters the loss.
+This all-or-none mask avoids pretending that a missing coordinate is an
+observed zero and gives every sampled unit one well-defined joint oracle
 bundle.
+
+For multi-target corpora with structurally missing coordinates (for example,
+expert-coded party manifestos where only a subset of policy dimensions applies
+to a given document), opt in explicitly with `root_target_partial=True` (and
+`node_target_partial=True` for DSPy node supervision). In partial mode,
+missing coordinates remain `None`/`NaN` rather than failing or coercing to
+zero, per-dimension metrics evaluate over each target's observed subset, and
+`joint` L1 aggregates over mutually observed coordinates only.
 
 The default training loss is the same unnormalized sum-L1 point distance:
 

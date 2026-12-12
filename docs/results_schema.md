@@ -26,7 +26,9 @@ identity `g`. Aligned cells are evaluation-only and require
 Every binary C-Tree has
 `L >= 1` leaves and `M = L - 1` merge applications. `full_doc` is full-span
 singleton geometry, not a synonym for identity; `ctree` is the recursive
-grammar and includes that singleton. `cell.execution_path` distinguishes:
+grammar and includes that singleton. The declared representation path
+(`g_contract.declared_representation` and `cell.axis.representation`)
+distinguishes:
 
 - `full_doc_direct`: `f(reduce_g(T)) = f(X)` with one materialized canonical
   identity call `g(X)=X`;
@@ -54,8 +56,10 @@ unused `g` slot nor a skipped training stage may be reported as learned.
 Representation, derived execution path, leaf count, merge-application count,
 configured mode, and realized outcome remain visible when cells are compared.
 
-The generic provider-neutral `llm` family does not optimize `g`; its fixed
-text-state/concatenation artifact must not be reported as learned. The
+The generic provider-neutral `llm` family executes fixed pure-LLM C-Tree
+artifacts (`prompted_ctree_g`, `exact_additive_merge_g`,
+`chunk_and_average_no_merge`) and direct identity scoring, and does not
+optimize `g`; its fixed artifacts must never be reported as learned. The
 optimizer-backed `dspy` family can compile one shared leaf/merge `g`, but a
 learned claim still requires its explicit realized update and role-support
 fields.
@@ -94,14 +98,20 @@ name a separate estimand.
 
 ## Blocks
 
-- **`cell`** — what was run: family, schedule, seed, axis, named supervision
-  level + resolved weights, full grid-axes provenance (doc_gold selection,
-  label mix + attach report), objective, final stage label. Representation
-  reports additionally preserve leaf count and merge-application count.
-  `g_mode` uses `identity|fixed|learned`; `g_contract.operator`,
-  `fit_status`, `learned_this_run`, `initial_g_artifact_present`, and
+- **`cell`** — what was run: `family`, `g_mode`, `g_contract`, `schedule`,
+  `model_artifact_contract`, `seed`, `axis` (including `representation`, leaf
+  count, merge-application count), `supervision` (named level + resolved
+  weights), `grid_axes` (doc_gold selection, label mix + attach report),
+  `objective`, `n_iterations`, and `final_stage_label`. `g_mode` uses
+  `identity|fixed|learned`; `g_contract.operator`, `fit_status`,
+  `learned_this_run`, `initial_g_artifact_present`, and
   `train_g_call_count`/`g_update_count` describe attempts and realized updates
   separately.
+- **`oracle_metric`** — declared point metric metadata (`metric="l1"`,
+  `point_distance="sum_absolute_coordinate_error"`).
+- **`g_contract`** — top-level mirror of the realized `g` operator contract
+  (`declared_representation`, `operator`, `fit_status`, `learned_this_run`,
+  `train_g_call_count`, `g_update_count`, `initial_g_artifact_present`).
 - **`model_artifact_contract`** — the package-wide model identity block. A
   reuse cell records `mode="reuse"`, the recursive source pair digest,
   `f_alignment="exact_source_artifact"`, and either
@@ -115,8 +125,9 @@ name a separate estimand.
     `scale_bounds` and `scale_bounds_source` recorded (`observed_gold_range`
     until a task supplies native bounds);
   - `joint`: the `l1` point metric, mean sum-absolute-coordinate distance,
-    and the number of complete prediction/target vectors entering that
-    mean;
+    and the number of prediction/target vectors entering that mean (when
+    `root_target_partial=True`, `joint` L1 is computed over mutually observed
+    coordinates only);
   - `per_dimension`: unpooled per-dimension metrics (pooling across
     dimensions inflates Pearson and is banned);
   - `sim`: `theta_first_regime_accuracy`, `theta_last_regime_accuracy`,
@@ -124,19 +135,36 @@ name a separate estimand.
     channel but always present.
 - **`local_laws`** — the evidence artifact's per-law summary
   (`summary`, `by_law_kind`, `source`).
-- **`cost`** — three components, reported separately, never blended:
+- **`cost`** — reported separately across distinct components, never blended:
   - `label_cost`: gold doc labels consumed (pinned doc_gold count), node
-    label source, gold vs distilled node-label counts, leaf/merge row counts;
-  - `one_time_compute`: fit wall seconds, train tree count, iterations;
-  - `marginal_inference`: eval prediction count;
-  - `resummary_ops`: `{count, population}` — recorded even when zero
-    (`empty_by_construction`), so an empty deployed-C2 stratum stays visible
-    instead of reading as a pass. The same rule applies to every zero-merge
-    singleton C-Tree, whether its state path is direct, fixed, or learned. A
-    nonidentity singleton `g` call has a realized C1 population, but its C3
-    population is structurally empty. A singleton `g` update therefore changes
-    the shared operator from leaf-call support only; it is not a
-    learned-composition result.
+    label source, gold vs distilled node-label counts,
+    `pre_attached_node_labels_consumed` and `pre_attached_provenance` (when
+    `local_label_mix="pre_attached"`), plus leaf/merge/recompression training
+    row counts (including DSPy artifact-fallback counts
+    `leaf_domain_training_row_count`, `merge_domain_training_row_count`,
+    `recompression_training_row_count`);
+  - `one_time_compute`: fit wall seconds, train tree count, iterations,
+    `configured_max_iterations`, `f_update_count`, and `g_update_count`;
+  - `marginal_inference`: eval prediction count plus, for pure-LLM and DSPy
+    runs, `llm_telemetry` (prompt/completion/total/cached/reasoning tokens,
+    peak prompt tokens, meta-refusal retries, abstention/error counts, summary
+    length token stats), `overflow_count`, and `truncated_count`;
+  - `resummary_ops`: `{count, population}` — `"empty_by_construction"` when
+    `recompression_rounds == 0`, or `"observed"` with the realized C2
+    recompression count when `recompression_rounds > 0`, so an empty
+    deployed-C2 stratum stays visible instead of reading as a pass. The same
+    rule applies to every zero-merge singleton C-Tree, whether its state path
+    is direct, fixed, or learned. A nonidentity singleton `g` call has a
+    realized C1 population, but its C3 population is structurally empty. A
+    singleton `g` update therefore changes the shared operator from leaf-call
+    support only; it is not a learned-composition result.
+- **`audit_rows`** — pointers to persisted per-call Audit 1 records and full
+  per-document execution traces emitted by pure-LLM/DSPy tree runs:
+  - `files`: `audit_records/iter_*_call_audit.jsonl` (one row per executed
+    leaf, binary merge including root merge, and optional C2 resummary call);
+  - `tree_trace_files`: `tree_traces/iter_*_tree_traces.jsonl[.gz]` (complete
+    `TreeExecutionTrace` JSONL records consumable by
+    `treepo.audit.sample_tree_call_audit`).
 - **`paired_rows`** — pointers to the per-document
   `prediction_records/iter_*_post_eval.jsonl` files plus the field mapping
   (`key=tree_id`, `prediction=prediction_scalar`, `gold=expert_score`,

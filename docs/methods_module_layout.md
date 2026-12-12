@@ -48,32 +48,52 @@ them.
 
 These import paths are contracts. Changing them is a breaking change.
 
-- `treepo.fit(...)` / `treepo.methods.learning.fit`
+- `treepo.fit(...)` / `treepo.predict(...)` / `treepo.align_model_artifacts(...)` (`treepo.learning`, `treepo.methods.learning`)
+- `treepo.chunking.*` (`chunk_document`, `chunk_documents_batch`, `chunk_to_tree_record`, `chunk_batch_to_tree_records`)
+- `treepo.audit.*` & `treepo.dsl.*` (core-light Audit 1 & Audit 2 statistical inference surfaces)
+- `treepo.schedule.*` & `treepo.bundles.*`
 - `treepo.methods.runtime.{IterationRecord, SplitMetrics, evaluate_splits, run_alternating_family}`
 - `treepo.methods.preference.*`
+- `treepo.methods.llm.*` (fixed C-Tree artifacts, `RolePromptPolicy`, `NO_MENTION_SENTINEL`, `META_REFUSAL_RE`)
 - `treepo.methods.fno.*`
 - `treepo.methods.dspy.*`
 - `treepo.methods.fixtures.*`
 - `treepo.tasks.manifesto.*`
-- Family names (including `"neural_operator"`, which resolves through
-  `families.py`), config keys, artifact keys, metric keys, manifest paths, and
-  preference export row shapes.
+- Family names (8 built-in families in `families.py`, including `"neural_operator"` and `"sklearn_lda"`), config keys, artifact keys, metric keys, manifest paths, and preference export row shapes.
 
-## The central fit path
+## The central fit and predict path
 
-`fit()` is deliberately tiny — load inputs, resolve the family, run the ladder,
-assemble the result:
+Top-level `src/treepo/learning.py` exposes `fit`, `predict`, and
+`align_model_artifacts`; inside `src/treepo/methods/`, orchestration is split
+by responsibility:
 
-- `learning.py` — `fit(spec)`: the single public learning surface (~60 lines).
+- `learning.py` — internal `fit(spec)` orchestrator (~390 lines): normalizes
+  inputs, resolves family/supervision/grid axes, runs the ladder, and builds
+  the `FitResult`.
+- `artifact_alignment.py` — `align_model_artifacts(...)` evaluation-only view
+  constructor and digest validator.
 - `_fit_inputs.py` — family/runtime resolution, sequence coercion, objective
   resolution.
+- `_family_config.py` — shared backend-config validation and extraction helpers.
+- `_grid_axes.py` — `doc_gold_n`, `root_observed_doc_ids`, `local_label_mix`
+  (`none` | `gold_fraction` | `llm_distilled` | `pre_attached`), and
+  `expand_grid_cells`.
+- `_supervision.py` — `supervision_level` presets and root/leaf/merge weight
+  resolution.
+- `_topology_contract.py` — binary C-Tree topology, leaf-count, and merge-count
+  contract checks.
+- `_distilled.py` — cached teacher node-label attachment backing
+  `local_label_mix="llm_distilled"`.
 - `_preference_traces.py` — `PreferenceDataset` → f/g training trace conversion.
 - `_fit_result.py` — `FitResult` assembly, final-metric flattening, split-metric
-  payloads, and prediction JSONL writing/collection.
+  payloads, prediction JSONL writing, plus `write_tree_traces` and
+  `write_call_audit_records`.
+- `_results.py` — canonical per-cell `results.json` writer (`write_results_json`).
 - `_run_manifest.py` — methods manifest writing and JSON default handling.
 - `_coerce.py` — scalar/vector coercion helpers shared across methods modules.
-- `families.py` — the small family-name registry; downstream packages register
-  additional runtimes here, keeping `treepo` branch-free.
+- `families.py` — the 8-family built-in registry (`oracle`,
+  `learnable_constant`, `classical_sketch`, `sklearn_lda`, `neural_operator`,
+  `fno`, `llm`, `dspy`); downstream packages register additional runtimes here.
 - `tradeoff.py` — the `TradeoffCurve` record: metric values across one
   ordered axis (canonically error vs `leaf_unit_count`), built from grid
   rows, written as JSON+CSV, rendered by `treepo.viz`.
@@ -109,6 +129,7 @@ _fno_encoding      leaf text/token extraction, embedding, numeric features     (
 _numeric_features  bit-hashing encoder for numeric-token leaf sequences        (DATA-PREP, used by _fno_encoding)
 _fno_targets       scalar/vector target extraction                             (DATA-PREP)
 _fno_transition    numeric transition-state targets/loss/rows                  (DATA-PREP)
+_fno_law_state     metadata/numeric local-law state tracking                   (DATA-PREP)
 _fno_statistic     _NeuralOperatorStatistic adapter                            (adapter)
    ▲
 _neural_operator_core   lean family runtime + build_* factories                (lean top)
@@ -119,18 +140,38 @@ fno.py             public facade
 `_fno_statistic` takes the family as an argument rather than importing the
 family class, so it stays below the runtime with no cycle.
 
-## DSPy stack
+## Pure-LLM and DSPy stacks
+
+Both `llm.py` and `_dspy_optimizer.py` share one stdlib-only C-Tree execution
+engine:
+
+- `_llm_tree.py` — shared pure-LLM C-Tree execution core imported by both
+  `llm.py` and `_dspy_optimizer.py`: role-explicit `RolePromptPolicy`, fixed
+  operator artifacts (`prompted_ctree_g_artifact`,
+  `exact_additive_merge_g_artifact`, `chunk_and_average_no_merge_g_artifact`),
+  lossless `no_mention_sentinel` merge bypass, `META_REFUSAL_RE` guard +
+  corrective retry, explicit `truncation_policy`, single-pool DAG concurrency
+  (`execute_llm_trees` using `queue.SimpleQueue` + `add_done_callback`),
+  `TreeExecutionTrace`, `CallAuditRecord`, `build_call_audit_records`, and
+  `aggregate_llm_telemetry`.
+- `llm.py` — provider-neutral `PromptedLLMFamily` executing direct scoring
+  (`g_mode="identity"`) and fixed pure-LLM C-Trees (`g_mode="fixed"`),
+  multi-target `K>1` (`root_target_partial`, `f_readout_mode="per_target_section"`),
+  and `_PromptedTextStatistic`.
 
 The optimizer-backed DSPy family is split at the same orchestration/data seam:
 
 - `dspy.py` is the stable public family surface. It owns configuration,
+  `f_mode="frozen"`, `configure_objective` (`local_law_weight` integration),
   prediction parsing, and the lean runtime methods that delegate record
   construction and optimization.
 - `_dspy_records.py` owns DSPy training data: node/`TaskState` extraction,
   topology-aware leaf/unary-recompression/binary-merge records, role weights,
-  and group-disjoint train/validation splitting.
-- `_dspy_optimizer.py` owns compiler integration, warm starts, program
-  persistence/reload, and recursive reduction through the one shared `g`.
+  `supervised_node_units` (`gold_fraction`) filtering, and group-disjoint
+  train/validation splitting.
+- `_dspy_optimizer.py` owns compiler integration, thread-safe `dspy.context(lm=lm)`
+  execution, warm starts, program persistence/reload, and recursive reduction
+  through the one shared `g` via `_llm_tree.py`.
 
 This split keeps provider/compiler machinery and row construction out of the
 public parser/config surface without introducing a second learning API.
@@ -185,13 +226,21 @@ keeping the model/ops layers acyclic.
 
 ## Other modules
 
-The remaining files are single-responsibility already: `contracts.py` (fit and
-family contracts), `canonical_defaults.py` (the generic `load_dataclass` TOML
+The remaining files under `src/treepo/methods/` are single-responsibility
+already: `contracts.py` (fit and family contracts, including `FitResult.scores`
+and `f_mode`), `canonical_defaults.py` (the generic `load_dataclass` TOML
 loader), `grid.py` (reproducible method-grid enumeration and JSON/CSV output),
 `oracles.py` (built-in oracle scorers), `learnable.py` (the
-`learnable_constant` family), `sketch.py` (the `classical_sketch` family),
-`lda.py` (the LDA fixture baseline helpers), and `llm.py` (the provider-neutral
-inference wrapper family). The decomposed DSPy family is described above.
+`learnable_constant` family), `sketch.py` (the `classical_sketch` family), and
+`lda.py` (the `sklearn_lda` family and LDA fixture baseline helpers). The
+pure-LLM and DSPy stacks are described above.
+
+Core-light top-level companion modules sitting outside `src/treepo/methods/`
+(strictly Python stdlib + NumPy): `chunking.py` (structure-aware lossless
+chunking and `TreeRecord` bridging), `audit.py` (Audit 1 first-exit accounting,
+finite-sample UCLs, `sample_tree_call_audit`, `cross_tree_disagreement_bound`),
+`dsl.py` (Audit 2 SRSWOR/stratified DSL, cross-fit PPI++, FWL/clustered OLS),
+and `_math_stats.py` (pure-Python exact Normal, Beta, and Student-t quantiles).
 
 ## Already-decomposed task/fixture modules
 

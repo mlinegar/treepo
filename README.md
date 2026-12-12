@@ -60,14 +60,20 @@ result = treepo.fit({
 })
 ```
 
-For prompted-LLM runs, install `treepo[llm]`. `family="llm"` can call
-OpenAI-compatible `/v1` servers directly, including vLLM, SGLang, hosted
-OpenAI-compatible APIs, and other compatible servers. It can also use any
-direct Python callable through `predict_fn`, including Hugging Face
-Transformers pipelines or custom local runtimes. This generic ``llm`` family
-is an inference/artifact adapter and does not optimize ``g``. DSPy runs use the
-same server settings with an optimizer-backed program family that learns the
-joint readout ``f`` and, for nonidentity C-Trees, one shared ``g``.
+For prompted-LLM runs, install `treepo[llm]`. `family="llm"` calls
+OpenAI-compatible `/v1` servers directly (including vLLM, SGLang, hosted
+OpenAI-compatible APIs, and multi-port `api_bases` round-robin pools), or any
+direct Python callable via `predict_fn` (such as Transformers pipelines).
+Beyond direct scoring (`g_mode="identity"`), `family="llm"` executes full fixed
+pure-LLM C-Trees (`g_mode="fixed"` with `prompted_ctree_g_artifact`,
+`exact_additive_merge_g_artifact`, or `chunk_and_average_no_merge_g_artifact`),
+including multi-target `K>1` shared trees (`root_target_partial=True`,
+`f_readout_mode="per_target_section"`), `RolePromptPolicy`, lossless
+`no_mention_sentinel` merge bypass, runtime `META_REFUSAL_RE` guard, explicit
+`truncation_policy`, and deadlock-free DAG concurrency (`max_concurrency`). It
+does not optimize `g`. DSPy runs (`family="dspy"`, `treepo[dspy]`) use the same
+serving stack to compile the joint readout `f` (or hold `f_mode="frozen"`) and
+one shared `g` with optional `local_law_weight > 0`.
 
 One common local setup is:
 
@@ -103,21 +109,28 @@ path, activate that environment before launch; the source checkout also includes
 ```python
 lm_config = {
     # Must match the model id returned by /v1/models, or the alias passed to
-    # vLLM with --served-model-name.
+    # vLLM with --served-model-name. Use api_bases=[...] for multi-port pools.
     "model": "Qwen/Qwen2.5-7B-Instruct",
     "api_base": "http://localhost:8000/v1",
     "api_key": "EMPTY",
-    "max_tokens": 256,
+    "max_tokens": 400,
     "temperature": 0.0,
+    "default_extra_body": {"chat_template_kwargs": {"enable_thinking": False}, "seed": 0},
 }
+
+# Fixed pure-LLM C-Tree execution (zero-shot prompted g, zero silent truncation)
+from treepo.methods.llm import prompted_ctree_g_artifact
 
 result = treepo.fit({
     "family": "llm",
+    "g_mode": "fixed",
     "train_data": train_trees,
     "eval_data": eval_trees,
-    "preference_data": preferences,
+    "initial_artifacts": {"g": prompted_ctree_g_artifact(no_mention_sentinel="[NO_RELEVANT_MENTION]")},
     "backend_config": {
         **lm_config,
+        "max_concurrency": 32,
+        "truncation_policy": "skip_overflow",
         "prompt_template": "Return only one numeric score.\n\n{text}\n\nScore:",
     },
 })
@@ -139,34 +152,73 @@ result = treepo.fit({
 })
 ```
 
-For DSPy prompt tuning, provide a non-disabled optimizer plus ``lm_config``.
-The family can construct default vector ``f``/``g`` programs from the declared
-target schema, or accept explicit ``f_program`` and ``g_program`` adapters.
-``dspy_program`` remains a compatibility alias for ``f_program``; it is not a
-replacement for the shared ``g_program``.
+For DSPy prompt compilation, provide a non-disabled optimizer plus `lm_config`.
+The family constructs default vector `f`/`g` programs from the declared target
+schema (or accepts explicit `f_program` and `g_program` adapters; `dspy_program`
+remains a compatibility alias for `f_program`), supports `f_mode="frozen"`,
+`local_law_weight > 0`, `root_target_partial=True`, and label-only `g` training
+(`require_g_reference_state=False` with custom `g_metric`).
+
+### Pure-LLM C-Tree, Cross-Tree Audit, and Design-Based Inference (Paper 1 Workflow)
 
 ```python
-result = treepo.fit({
+import numpy as np
+import treepo
+from treepo.audit import cross_tree_disagreement_bound, sample_tree_call_audit
+from treepo.chunking import chunk_batch_to_tree_records
+from treepo.dsl import (
+    allocate_disagreement_strata,
+    power_tuned_ppi_srswor,
+    stratified_difference_estimate,
+)
+
+# 1. Partition documents losslessly (Knuth--Plass balanced DP) and compile shared g
+train_trees_8k = chunk_batch_to_tree_records(train_ids, train_texts, target_size=8000, root_labels=train_y)
+val_trees_8k = chunk_batch_to_tree_records(val_ids, val_texts, target_size=8000, root_labels=val_y)
+
+fit_res = treepo.fit({
     "family": "dspy",
-    "schedule": "fg",
     "g_mode": "learned",
-    "oracle_targets": oracle_targets,
-    "train_data": train_trees,
-    "eval_data": eval_trees,
-    "preference_data": preferences,
+    "f_mode": "frozen",
+    "train_data": train_trees_8k,
+    "eval_data": val_trees_8k,
+    "local_law_weight": 1.0,
+    "seed": 0,
     "backend_config": {
         "optimizer": "bootstrap_random_search",
         "lm_config": lm_config,
-        # Optional overrides; otherwise defaults come from oracle_targets.
-        # "f_program": f_program,
-        # "g_program": g_program,
+        "max_completion_tokens": 400,
+        "max_concurrency": 32,
+        "no_mention_sentinel": "[NO_RELEVANT_MENTION]",
     },
 })
+
+# 2. Label-free diagnostic: score frozen C-Tree across two leaf sizes via treepo.predict
+corpus_4k = chunk_batch_to_tree_records(doc_ids, docs, target_size=4000)
+corpus_16k = chunk_batch_to_tree_records(doc_ids, docs, target_size=16000)
+preds_4k = treepo.predict(corpus_4k, fit_res)
+preds_16k = treepo.predict(corpus_16k, fit_res)
+
+disagreement = np.abs(preds_4k.scores - preds_16k.scores)
+lb = cross_tree_disagreement_bound(preds_4k.scores, preds_16k.scores, eps=0.5)
+
+# 3. Audit 1 (calls): sample internal C1/C3 calls with logged propensities
+call_audit = sample_tree_call_audit(preds_4k, n_calls=10, seed=0)
+
+# 4. Audit 2 (documents): stratified design (or SRSWOR cross-fit PPI++)
+strata = allocate_disagreement_strata(disagreement, n_total=50, n_strata=2, pi_min=0.05)
+strat_idx = strata.sample_indices(np.random.default_rng(0))
+strat_res = stratified_difference_estimate(
+    preds_4k.scores, strata.strata_all, gold_labels[strat_idx], strat_idx, power_tune=True
+)
+# Under SRSWOR (never mix stratified indices into SRSWOR PPI++):
+srs_idx = np.random.default_rng(0).choice(len(docs), size=50, replace=False)
+ppi_res = power_tuned_ppi_srswor(preds_4k.scores, gold_labels[srs_idx], srs_idx, crossfit=True, seed=None)
 ```
 
-The one compiled ``g`` receives both role-tagged leaf and merge examples and is
-reused at every call in ``reduce_g``. Generic ``family="llm"`` remains the
-inference-only route.
+The one compiled `g` receives both role-tagged leaf and merge examples and is
+reused at every call in `reduce_g`. Generic `family="llm"` executes fixed
+pure-LLM C-Trees and direct scoring without optimizing `g`.
 
 ## Examples
 
@@ -267,13 +319,14 @@ composition.
 downstream families can return `treepo.methods.GTrainOutcome` when artifact
 equality cannot disclose whether an update actually occurred.
 
-The provider-neutral families have distinct semantics. ``family="llm"``
-supports inference and artifact plumbing but does not optimize ``g``.
-``family="dspy"`` is optimizer-backed: it learns vector ``f`` and, when
-``g_mode="learned"`` reaches a g-step, compiles one shared ``g`` over the
-available leaf/merge call domains. The result calls it learned only when the
-realized contract reports an update. ``offline_fixture`` is a fixed analytic
-control and is never learned-g evidence.
+The provider-neutral language families have distinct semantics. `family="llm"`
+executes direct scoring and fixed pure-LLM C-Tree operators
+(`prompted_ctree_g`, `exact_additive_merge_g`, `chunk_and_average_no_merge`)
+but does not optimize `g`. `family="dspy"` is optimizer-backed: it learns
+vector `f` (or holds `f_mode="frozen"`) and, when `g_mode="learned"` reaches a
+g-step, compiles one shared `g` over the available leaf/merge call domains. The
+result calls it learned only when the realized contract reports an update.
+`offline_fixture` is a fixed analytic control and is never learned-g evidence.
 
 `K={1,3,57}` all use the same `treepo.fit(...)` API, exact named target-vector
 contract, and mean document-level sum-L1 metric; `K=1` is not a scalar-only
@@ -298,22 +351,36 @@ local-law certificates, visualization, and neural operators (`fno`, `tfno`,
 
 ## Package Map
 
-- Methods and objectives: `treepo.fit(...)`, `treepo.methods`, and
-  `treepo.objective.ObjectiveSpec`.
-- Gold data and imported datasets: use `TreeRecord`, `TreeNode`, `TaskState`,
-  `treepo.tree.load_tree_records`, and `treepo.tree.write_tree_records_jsonl`.
+- Methods, inference, and objectives: `treepo.fit(...)`, `treepo.predict(...)`
+  (with `FitResult.scores`), `treepo.align_model_artifacts(...)`,
+  `treepo.methods` (8 built-in families: `oracle`, `learnable_constant`,
+  `classical_sketch`, `sklearn_lda`, `neural_operator`, `fno`, `llm`, `dspy`),
+  and `treepo.objective.ObjectiveSpec`.
+- Structure-aware chunking & trees: `treepo.chunking` (`chunk_document`,
+  `chunk_to_tree_record`, `chunk_batch_to_tree_records`), `TreeRecord`,
+  `TreeNode`, `TaskState`, `treepo.tree.build_balanced_tree_record`,
+  `treepo.tree.load_tree_records`, `treepo.tree.write_tree_records_jsonl`,
+  `treepo.schedule`, and `treepo.bundles`.
+- Call-level auditing & design-based inference: `treepo.audit` (Audit 1
+  first-exit accounting, finite-sample UCLs, cross-tree disagreement lower
+  bound, `sample_tree_call_audit`) and `treepo.dsl` (Audit 2 SRSWOR difference,
+  cross-fit PPI++, disagreement-stratified estimation with optional per-stratum
+  power tuning, DSL OLS with exact FWL fixed effects and cluster-robust SEs,
+  gold sample-size calculator).
 - Labels, preferences, and online annotation outputs: store them as
   `PreferenceDataset` records with candidate scores, ranks, propensities, and
   metadata.
-- Audits and guarantees: use `treepo.local_law.LocalLawAuditRow`,
-  `treepo.local_law`, `treepo.evidence`, and `treepo.certificate`.
-- Trainer exports: use `treepo.finetune` and `treepo.methods.preference` for
+- Local laws, evidence, and visualization: `treepo.local_law`,
+  `treepo.sampling`, `treepo.evidence`, `treepo.certificate`, and `treepo.viz`.
+- Trainer exports: `treepo.finetune` and `treepo.methods.preference` for
   supervised, DPO, reward-model, and GRPO views.
 - New implementations: register a family with
   `treepo.methods.families.register_family(...)` or provide an LLM/DSPy
   callable through `backend_config`.
 
 For details, see [`docs/architecture.md`](docs/architecture.md),
+[`docs/chunking.md`](docs/chunking.md),
+[`docs/audit_and_dsl.md`](docs/audit_and_dsl.md),
 [`docs/tree_and_sampling.md`](docs/tree_and_sampling.md),
 [`docs/preference_data.md`](docs/preference_data.md),
 [`docs/semantic_forests.md`](docs/semantic_forests.md),

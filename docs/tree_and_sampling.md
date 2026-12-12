@@ -22,10 +22,13 @@ leaf-call rows and C3 internal-call rows, when eligible, update that same
 parameter set; there is no separate `train_reduce_g`. The same updated `g` is
 used at both call types.
 
-The generic provider-neutral `llm` family exposes fixed
-text-state/concatenation behavior and does not optimize `g`. The
-optimizer-backed `dspy` family learns one program over leaf and merge examples
-and preserves this one-operator contract throughout recursive execution.
+The generic provider-neutral `llm` family executes fixed binary pure-LLM
+C-Trees (`prompted_ctree_g`, `exact_additive_merge_g`,
+`chunk_and_average_no_merge`) and direct scoring via `methods/_llm_tree.py`
+with role-explicit prompts, lossless sentinel merge bypass, and per-call audit
+rows; it does not optimize `g`. The optimizer-backed `dspy` family learns one
+program over leaf and merge examples and preserves this one-operator contract
+throughout recursive execution.
 
 ## Topology and the singleton base case
 
@@ -78,45 +81,62 @@ both are honored:
 children or is named as another node's parent. `TreeRecord.root()` prefers an
 explicit `unit_type="root"` node, then nodes that no edge points into.
 
-Task fixtures (`treepo.tasks.manifesto`, `treepo.methods.fixtures`) produce
-flat records — leaves plus a root — because the record captures observation
-granularity. The merge topology over those leaves belongs to the family that
-composes them (next section). A manifesto root with more than two leaves
-lists every child in `metadata["child_node_ids"]` and leaves the binary
-child-id slots empty.
+Task fixtures (`treepo.tasks.manifesto`, `treepo.methods.fixtures`) can produce
+either flat records — leaves plus a root — capturing observation granularity,
+or canonical balanced binary trees with `2L - 1` nodes via
+`treepo.tree.build_balanced_tree_record(...)` (and
+`manifesto_tree_records(..., binary_topology=True)`). For raw documents,
+`treepo.chunking.chunk_to_tree_record` and `chunk_batch_to_tree_records` build
+canonical balanced binary `TreeRecord`s directly from Knuth--Plass `balanced_dp`
+(or structure-aligned) leaves; see [`docs/chunking.md`](chunking.md). A flat
+manifesto root with more than two leaves lists every child in
+`metadata["child_node_ids"]` and leaves the binary child-id slots empty.
 
 Leaf grouping: `leaf_unit_count` groups adjacent document units (for example
 qsentences) into one leaf, weight-averaging scores and concatenating text
 (`tasks/manifesto/trees.py:_group_doc_units_into_leaves`,
 `methods/fixtures/common.py:leaf_slices`). Leaf order is document order.
 
-## Merge topology: one schedule, three implementations
+## Merge topology: single canonical schedule (`treepo.schedule`)
 
-The built-in neural-operator families compose leaf states with a single
-schedule, defined in `methods/_fno_models.py` and mirrored exactly by the
-supervision-target builder:
+All tree builders, models, pure-LLM executors, and visualizers share one
+canonical schedule defined in `treepo.schedule` (`merge_order`,
+`merge_children`, `merge_depths`, `fold`, `fold_with_trace`):
 
-- adjacent states pair up as (0,1), (2,3), … in leaf order;
-- an odd leftover state joins the next level after the merged states;
-- the node trace lists every logical node exactly once: leaves first, then
-  each merge level bottom-up, root last. A tree with `L` leaves yields
-  `2L − 1` trace rows.
+- adjacent states pair up as `(0, 1), (2, 3), ...` in leaf order under
+  `schedule="balanced"` (with `"left_to_right"` and `"right_to_left"` also
+  available);
+- **odd-carry vs. C2 recompression**: an odd leftover leaf or intermediate
+  state carries upward **unchanged** into the next merge level (zero LLM calls,
+  no fake unary odd-carry node). Explicit C2 recompression fires **only** when
+  `recompression_rounds >= 1` is requested, emitting explicit unary
+  `"recompress"` calls recorded in `cost.resummary_ops` (`population="observed"`)
+  and `audit_records/`;
+- without extra C2 rounds, the node trace lists every logical node exactly
+  once: leaves first, then each merge level bottom-up, root last. A tree with
+  `L` leaves yields exactly `2L - 1` nodes (`L` leaves and `L - 1` binary
+  merges, including the root merge).
 
 At `L = 1`, that formula gives one row: the root is the leaf. Sampling and
 supervision code must not emit separate root and leaf node rows for that one
 logical node. It may retain root-task and C1 evidence as distinct channels.
-Three places implement this schedule and must stay in lockstep:
 
-1. `_UnifiedGTreeModel._compose` / `_compose_batch` (`methods/_fno_models.py`) —
-   the torch forward pass;
-2. `_numeric_transition_rows` (`methods/_fno_transition.py`) — the exact
-   per-node supervision targets;
-3. `_pairwise_merge_depths` (`methods/_fno_transition.py`) — per-node depths
-   in trace order.
+Four surfaces consume `treepo.schedule` directly as the single source of truth:
 
-`_numeric_transition_state_loss` and the statistic's `local_law_rows` raise
-on any node-count mismatch between a model trace and its targets, so drift
-between these implementations surfaces as an error. State width may differ:
+1. `treepo.tree.build_balanced_tree_record` — canonical `2L - 1` `TreeRecord`
+   construction (used by `treepo.chunking` and `manifesto_tree_records(..., binary_topology=True)`);
+2. `treepo.methods._llm_tree.execute_llm_trees` — pure-LLM and DSPy tree
+   execution, emitting a per-call audit record for every executed leaf, every
+   binary merge (including the root merge), and every optional C2 recompression
+   call;
+3. `treepo.methods._fno_models` / `_fno_transition` (`_numeric_transition_rows`,
+   `_pairwise_merge_depths`) — batched torch forward passes, per-node targets,
+   and depth vectors;
+4. `treepo.viz` — trace-indexed merge tree synthesis via
+   `treepo.schedule.merge_children`.
+
+Node-count mismatches between a model trace and its targets fail loudly in the
+FNO transition-loss path and statistic `local_law_rows`. State width may differ:
 the first target-width dimensions of the learned state carry the supervised
 transition vector.
 
@@ -156,6 +176,14 @@ uniform without-replacement design under a named policy (`all`, `fixed`,
 `fraction`, `sqrt`, `log2`) and `apply_node_audit` realizes it on
 fully-labeled audit rows: drawn rows keep their oracle losses, undrawn rows
 keep only the proxy, and every row logs the design propensity `q / N`.
+
+For frozen-C-Tree Audit 1 call-level auditing (`compute_first_exit_indicators`,
+`ht_document_failure_total`, `sample_tree_call_audit`, finite-sample UCLs, and
+`cross_tree_disagreement_bound`) and Audit 2 design-based DSL / PPI++
+inference (`difference_estimate_srswor`, `power_tuned_ppi_srswor`,
+`allocate_disagreement_strata`, `stratified_difference_estimate`,
+`dsl_ols_regression` with FWL fixed effects and cluster-robust SEs), see
+[`docs/audit_and_dsl.md`](audit_and_dsl.md).
 
 ## The corrected objective
 

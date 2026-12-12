@@ -54,10 +54,10 @@ actually imports it.
 test passes forever and certifies code nobody runs.
 
 **Example.** `honesty.py` (132 lines) was imported solely by
-`test_unified_contracts.py`; `tree.load_tree_records` and
-`local_law.corrected_losses_from_rows` had the same single-test lifecycle. All
-were deleted with their test sections; the JSONL round-trip test now reads the
-file directly.
+`test_unified_contracts.py`; `local_law.corrected_losses_from_rows` had the
+same single-test lifecycle. Both were deleted with their test sections.
+(By contrast, `tree.load_tree_records` remains part of the public
+`treepo.tree` JSONL IO surface alongside `write_tree_records_jsonl`.)
 
 **Rule.** Ship API that a workflow, example, or downstream consumer exercises.
 And run the consumer check over EVERY workspace root before classifying: the

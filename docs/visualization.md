@@ -118,12 +118,12 @@ that computed topology: leaves `0..L-1` in position order, then each merge
 level bottom-up, root state last (index `2L−2`).
 
 When a flat record carries trace-keyed rows, the view synthesizes the
-intermediate `merge_<index>` nodes from the shared pairwise schedule
-(`_pairwise_merge_children` in `treepo.methods._fno_transition`, the same
-definition the depth helper uses) and attaches each loss to its real node —
-so you see proxy losses on the tree the model actually computed, root at
-depth 0. If the trace indices and the record's leaf count disagree, the call
-raises rather than attaching losses to the wrong nodes.
+intermediate `merge_<index>` nodes from the shared canonical schedule
+(`merge_children` in `treepo.schedule`, the same definition used across FNO,
+`build_balanced_tree_record`, and `_llm_tree`) and attaches each loss to its
+real node — so you see proxy losses on the tree the model actually computed,
+root at depth 0. If the trace indices and the record's leaf count disagree, the
+call raises rather than attaching losses to the wrong nodes.
 
 ## The five reference views
 

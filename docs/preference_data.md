@@ -67,6 +67,9 @@ result = treepo.fit({
     "train_data": train_trees,
     "eval_data": eval_trees,
     "preference_data": preferences,
+    # Passing predict_fn without an optimizer runs in optimizer="none" inference mode.
+    # For compiled DSPy learning, pass optimizer="bootstrap" (or "bootstrap_random_search"),
+    # lm_config={...}, and optionally f_mode="frozen" / local_law_weight=1.0.
     "backend_config": {"predict_fn": predict_fn},
 })
 ```

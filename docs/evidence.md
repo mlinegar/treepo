@@ -11,12 +11,28 @@ artifact at `result.artifacts["evidence"]`.
 ```json
 {
   "version": "0.1",
-  "run": {"family": "neural_operator", "schedule": "fg", "g_mode": "learned", "g_contract": {"operator": "learned_shared", "fit_status": "fitted_this_run", "learned_this_run": true, "g_update_count": 1}, "status": "success", "n_iterations": 3, "output_dir": "..."},
-  "root": {"metrics": {}, "split_metrics": {}},
+  "run": {
+    "family": "neural_operator",
+    "schedule": "fg",
+    "g_mode": "learned",
+    "g_contract": {
+      "operator": "learned_shared",
+      "fit_status": "fitted_this_run",
+      "learned_this_run": true,
+      "f_update_count": 2,
+      "g_update_count": 1
+    },
+    "model_artifact_contract": {"mode": "source", "equation": "f(reduce_g(T))"},
+    "status": "success",
+    "n_iterations": 3,
+    "output_dir": "..."
+  },
+  "grid_axes": {"seed": 0, "doc_gold": {}, "local_label_mix": "none"},
+  "root": {"present": true, "metrics": {}, "split_metrics": {}},
   "preferences": {"present": true, "summary": {}, "counts": {}, "files": {}},
-  "statistic": {"present": true, "info": {}, "local_law_summary": {}},
+  "statistic": {"present": true, "info": {}, "local_law_row_count": 0, "local_law_summary": {}},
   "local_laws": {"present": true, "summary": {}, "by_law_kind": {}},
-  "predictions": {"present": true, "files": []}
+  "predictions": {"present": true, "file_count": 1, "files": []}
 }
 ```
 
@@ -33,9 +49,10 @@ run produced no evidence of that kind. Downstream readers branch on the flag.
   labels, node labels, scored candidates, pairwise preferences, and ranked
   groups are all projections of the same dataset.
 - **statistic** — executable-state metadata when a family exposes a
-  `ComposableStatistic`. Exact sketches and trained neural operators fill this
-  section; LLM/DSPy wrappers fill it when a downstream task supplies an
-  executable task-specific statistic.
+  `ComposableStatistic`. Exact sketches, trained neural operators, and both
+  `PromptedLLMFamily` (`family="llm"`) and `DSPyFamily` (`family="dspy"`)
+  populate this section natively (the language families expose
+  `_PromptedTextStatistic`, including named multi-target vectors).
 - **local_laws** — summaries produced by
   `treepo.local_law.audit_local_laws(...)`, using the `LocalLawAuditRow`
   vocabulary throughout: `law_kind`, `observed`, `propensity`,
@@ -78,7 +95,11 @@ manifest, evidence, and grid artifacts.
 - `operator=fixed_nonidentity_or_family_owned` for an explicit concrete
   deterministic/frozen operator supplied under `g_mode=fixed`;
 - `operator=learned_shared` only when `learned_this_run=true` and
-  `g_update_count>0`; and
+  `g_update_count>0`;
+- `operator=learned_shared_reused` when a verified initial learned artifact is
+  evaluated without an update;
+- `operator=learned_unverified_operator` when a non-verified learned artifact
+  is supplied without a realized update; and
 - `operator=trainable_not_updated_this_run` when `g_mode=learned` but this
   fit executed no `g` update. A warm-start artifact may have prior training
   provenance, so `initial_g_artifact_present` remains explicit.
@@ -108,11 +129,13 @@ path, leaf count, merge-application count, and call-stratum evidence
 populations belong in run provenance whenever a downstream report compares
 these cells.
 
-The generic provider-neutral `llm` family does not optimize `g`; its fixed
-text-state/concatenation behavior and any artifact-only `train_g(...)` call are
-not update evidence. The optimizer-backed `dspy` family learns one shared `g`
-program for leaf and merge roles. Even there, configured trainability is not
-evidence: the run must return an explicit realized update outcome.
+The generic provider-neutral `llm` family executes fixed pure-LLM C-Tree
+operators (`prompted_ctree_g`, `exact_additive_merge_g`,
+`chunk_and_average_no_merge`) and direct scoring without optimizing `g`; any
+artifact-only `train_g(...)` call is not update evidence. The optimizer-backed
+`dspy` family learns one shared `g` program for leaf and merge roles. Even
+there, configured trainability is not evidence: the run must return an explicit
+realized update outcome.
 
 `K=1`, `K=3`, and `K=57` retain the same ordered named-vector prediction rows
 and sum-L1 metric. Mirroring the sole K=1 coordinate into scalar compatibility

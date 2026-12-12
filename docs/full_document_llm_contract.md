@@ -23,9 +23,13 @@ A summarized singleton is also a valid full-span C-Tree. Its path is
 nonidentity `g` once even though it has no internal nodes. A realized update
 changes the same shared `g` that a larger tree would use recursively, but the
 singleton supplies no internal-call or C3 evidence for learned composition.
-The provider-neutral `llm` family does not optimize `g`. The optimizer-backed
-`dspy` family can learn this shared nonidentity `g`, using the same program at
-leaf and merge calls, and must return an explicit realized update outcome.
+The provider-neutral `llm` family executes both full-document direct scoring
+(`g_mode="identity"`) and fixed pure-LLM C-Tree operators (`g_mode="fixed"`
+with `prompted_ctree_g_artifact`, `exact_additive_merge_g_artifact`, or
+`chunk_and_average_no_merge_g_artifact`) without optimizing `g`. The
+optimizer-backed `dspy` family can learn this shared nonidentity `g`, using the
+same program at leaf and merge calls, and must return an explicit realized
+update outcome.
 
 There is never a separately learned `reduce_g`. For any larger tree,
 `reduce_g(Leaf(b)) = g(b)` and
@@ -66,6 +70,21 @@ that partition is guaranteed.
 These records do not send requests. In particular, credentials and HTTP
 headers are not fields in the contract; credential-like keys are rejected
 from persisted record payloads and metadata.
+
+When running live OpenAI-compatible full-document controls through
+`treepo.llm.OpenAICompatibleChatClient` or `family="llm"`, the runtime
+provides:
+
+- `ChatCompletionResult`: returns completion text paired with normalized
+  `TokenUsage`, `finish_reason`, `response_id`, `model`, and latency;
+- `api_bases`: multi-port round-robin across OpenAI-compatible vLLM/SGLang
+  endpoints with thread-local `requests.Session` pooling and bounded retries;
+- `default_extra_body`: forwards model-specific serving controls such as
+  `{"chat_template_kwargs": {"enable_thinking": False}, "seed": 0}`;
+- Explicit zero-silent-truncation `truncation_policy` (`"error"` raises before
+  sending; `"skip_overflow"` records `status="context_overflow"` and
+  `overflow_count` with zero HTTP calls; `"explicit_prefix"` truncates
+  explicitly and logs `truncated=True` and `chars_dropped`).
 
 ```python
 from treepo.llm import JSONRequestRecord, JSONResultRecord

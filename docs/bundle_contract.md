@@ -20,7 +20,9 @@ A bundle is a directory. Two shapes are supported:
   different topology and must be loaded explicitly).
 
 `load_labeled_tree_bundle(path, *, split=None, dimension=None)` accepts a
-`labeled_trees.jsonl` file, a run directory, or a single-run top-level directory.
+`labeled_trees.jsonl` file, a run directory, a single-run top-level directory,
+or any alternative on-disk bundle format registered via
+`register_bundle_reader(detect, reader)`.
 
 ## `labeled_trees.jsonl` — one tree per line
 
@@ -103,6 +105,33 @@ paths are producer-side and are not read by treepo.
 - The tree `version` is preserved as `metadata["schema_version"]` for callers
   that want to gate on it. `treepo.bundles.KNOWN_TREE_VERSIONS` lists the
   versions validated so far; values outside it are not rejected.
+- **CMP code-convention refusal gate (`REQUIRED_CMP_CODE_CONVENTION = "official_v4"`):**
+  Whenever a bundle's nodes carry `cmp_counts` metadata, `load_labeled_tree_bundle`
+  requires a sibling `summary.json` or parent `manifest.json` stamped with
+  `"cmp_code_convention": "official_v4"` (the Manifesto Project's official
+  v5→v4 mapping `202.2 / 605.2 / 703.2 -> 000`). Unstamped or legacy-convention
+  CMP bundles raise `BundleFormatError` rather than silently loading mixed
+  substrates.
+
+## Alternative Bundle Readers And Rollup Verification
+
+Three companion helpers in `treepo.bundles` support downstream storage formats
+and additive target checks:
+
+- `register_bundle_reader(detect, reader)`: registers an alternative on-disk
+  format checked before the default `labeled_trees.jsonl` path. `detect(path)`
+  is a cheap filesystem predicate; `reader(path, split=..., dimension=...)`
+  must return the same `list[TreeRecord]` contract and enforce the same
+  `official_v4` CMP convention gate.
+- `record_from_tree_row(row, *, dimension=None, where="<row>")`: converts one
+  `LabeledTree.to_dict()`-shaped mapping using the exact same lossless
+  `TreeRecord` coercion used by the JSONL loader, so alternative columnar
+  readers share one single row-conversion contract.
+- `leaf_rollup_report(records, *, weight_key=None)`: checks the additive rollup
+  identity on loaded `TreeRecord`s by comparing each record's `root_label`
+  against the (optionally `weight_key`-weighted) mean of its leaf labels,
+  reporting `mean_abs_error`, `max_abs_error`, `pearson`, `n_distinct_root_labels`,
+  and `degenerate_root_labels` (surfacing vacuous constant-label bundles).
 
 ## What the loader produces
 

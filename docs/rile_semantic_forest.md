@@ -325,6 +325,13 @@ report = manifesto_rile_component_report(
 
 There is deliberately no generic implicit scalarization for `K>1`.
 
+For canonical binary trees with zero fake unary odd-carry nodes, pass
+`binary_topology=True` to `manifesto_tree_records(...)` (backed by
+`treepo.tree.build_balanced_tree_record`). For pure-LLM zero-C3 exact additive
+$(\Delta, M)$ controls over Manifesto RILE, see
+`treepo.methods.llm.exact_additive_merge_g_artifact` and
+[`docs/audit_and_dsl.md`](audit_and_dsl.md).
+
 ## Paired family-grid example
 
 The package example exposes one grid contract through two family adapters:
