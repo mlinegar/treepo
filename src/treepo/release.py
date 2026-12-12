@@ -138,8 +138,11 @@ def _is_core_light_path(path: Path) -> bool:
     rel = path.relative_to(SRC_ROOT)
     return rel.parts[0] in {
         "__init__.py",
+        "_math_stats.py",
+        "audit.py",
         "certificate.py",
         "common.py",
+        "dsl.py",
         "local_law.py",
         "objective.py",
         "sampling.py",

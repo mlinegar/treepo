@@ -49,6 +49,14 @@ areas:
     status: ready
     package: treepo.forest
     note: Named joint-vector identity for one shared learned g over a population of document C-Trees/views; not independent per-target fit orchestration.
+  - id: call_audit
+    status: ready
+    package: treepo.audit
+    note: Core-light first-exit call-audit indicators, Horvitz-Thompson failure totals, finite-sample UCLs, cross-tree disagreement bounds, and per-document call-audit sampling.
+  - id: dsl_inference
+    status: ready
+    package: treepo.dsl
+    note: Core-light design-based finite-population inference (SRSWOR difference, PPI++/GREG cross-fit, disagreement-stratified allocation, and moment-equation DSL OLS with FWL fixed effects).
   - id: app_families
     status: extension
     note: Application-specific runtimes register downstream; the optimizer-backed DSPy joint-f/shared-g family is built in behind treepo[dspy].
@@ -86,6 +94,14 @@ entries:
     target: treepo.finetune
     class: package
     note: Trainer-neutral fine-tuning views exported from the single PreferenceDataset boundary.
+  - path: src/treepo/audit.py
+    target: treepo.audit
+    class: package
+    note: Core-light call-level first-exit auditing, finite-sample UCLs, cross-tree disagreement bounds, and per-document call sampling without optional dependencies.
+  - path: src/treepo/dsl.py
+    target: treepo.dsl
+    class: package
+    note: Core-light finite-population design-based inference (DSL, PPI++, disagreement stratification, and FWL moment-equation OLS) without optional dependencies.
   - path: scripts/start_vllm.sh
     target: scripts/start_vllm.sh
     class: shim
