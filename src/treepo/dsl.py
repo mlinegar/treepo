@@ -15,11 +15,17 @@ compression-tree predictions with held-out probability samples of gold labels:
 - :func:`allocate_group_stratified_sample`: proportional group-stratified SRSWOR
   allocation with per-group minimums for fixed-effect regressions.
 - :func:`dsl_ols_regression`: debiased moment-equation OLS for compressed text
-  as outcome (Case A), covariate (Case B), or both, with exact Frisch--Waugh--Lovell
-  fixed-effect projection (``fe_groups``) and finite-population / superpopulation
-  sandwich standard errors.
+  as outcome (Case A), covariate (Case B), or both, with optional power tuning
+  (``lambda_weight``), exact Frisch--Waugh--Lovell fixed-effect projection
+  (``fe_groups``), cluster-robust standard errors (``clusters``), and
+  finite-population / superpopulation sandwich standard errors.
+- :func:`dsl_iv_2sls`: debiased just-identified and over-identified 2SLS/IV
+  moment estimation for compressed outcomes, compressed endogenous regressors,
+  or both using exact external instruments ``Z_inst``, with finite-population,
+  superpopulation, stratified, and cluster-robust sandwich standard errors.
 - :func:`gold_sample_size` (and alias :func:`gold_sample_size_calculator`):
-  finite-population SRSWOR gold sample-size and precision calculator.
+  finite-population SRSWOR gold sample-size and precision calculator with
+  optional noisy-gold reliability ceiling (``sigma_gold_sq`` / ``reliability``).
 - :func:`dsl_ppipp_estimate`: unified convenience entry point for PPI++ or
   stratified DSL estimation.
 """
@@ -209,6 +215,7 @@ class DSLOlsResult:
     alpha: float
     n_fe_groups: int = 0
     n_clusters: int = 0
+    lambda_weight: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -241,6 +248,71 @@ class DSLOlsResult:
             "alpha": self.alpha,
             "n_fe_groups": self.n_fe_groups,
             "n_clusters": self.n_clusters,
+            "lambda_weight": self.lambda_weight,
+        }
+
+
+@dataclass(frozen=True)
+class DSLIvResult:
+    """Result of debiased moment-equation 2SLS/IV estimation."""
+
+    coef: np.ndarray
+    se: np.ndarray
+    cov: np.ndarray
+    ci_normal: np.ndarray  # shape (p, 2)
+    ci_t: np.ndarray  # shape (p, 2)
+    se_finite_pop: np.ndarray
+    se_superpop: np.ndarray
+    gold_only_coef: np.ndarray
+    gold_only_se: np.ndarray
+    gold_only_ci_normal: np.ndarray
+    gold_only_ci_t: np.ndarray
+    naive_plugin_coef: np.ndarray
+    naive_plugin_se: np.ndarray
+    variance_ratio: np.ndarray
+    label_savings: np.ndarray
+    feature_names: Tuple[str, ...]
+    case: str  # "outcome", "covariate", or "both"
+    fpc_applied: bool
+    n: int
+    N: int
+    p: int
+    n_instruments: int
+    overidentified: bool
+    df: int
+    alpha: float
+    n_clusters: int = 0
+    lambda_weight: float = 1.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "coef": self.coef.tolist(),
+            "se": self.se.tolist(),
+            "cov": self.cov.tolist(),
+            "ci_normal": self.ci_normal.tolist(),
+            "ci_t": self.ci_t.tolist(),
+            "se_finite_pop": self.se_finite_pop.tolist(),
+            "se_superpop": self.se_superpop.tolist(),
+            "gold_only_coef": self.gold_only_coef.tolist(),
+            "gold_only_se": self.gold_only_se.tolist(),
+            "gold_only_ci_normal": self.gold_only_ci_normal.tolist(),
+            "gold_only_ci_t": self.gold_only_ci_t.tolist(),
+            "naive_plugin_coef": self.naive_plugin_coef.tolist(),
+            "naive_plugin_se": self.naive_plugin_se.tolist(),
+            "variance_ratio": self.variance_ratio.tolist(),
+            "label_savings": self.label_savings.tolist(),
+            "feature_names": list(self.feature_names),
+            "case": self.case,
+            "fpc_applied": self.fpc_applied,
+            "n": self.n,
+            "N": self.N,
+            "p": self.p,
+            "n_instruments": self.n_instruments,
+            "overidentified": self.overidentified,
+            "df": self.df,
+            "alpha": self.alpha,
+            "n_clusters": self.n_clusters,
+            "lambda_weight": self.lambda_weight,
         }
 
 
@@ -263,6 +335,10 @@ class GoldSampleSizeResult:
     n_gold_only: Optional[int]
     labels_saved: Optional[int]
     pct_labels_saved: Optional[float]
+    sigma_gold_sq: float = 0.0
+    reliability: Optional[float] = None
+    max_achievable_savings: Optional[float] = None
+    latent_variance_floor: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -777,6 +853,14 @@ def stratified_difference_estimate(
     per-stratum power-tuning weight ``lambda_h`` (with finite-population-exact
     leave-training-fold-out centering inside each stratum when ``crossfit=True``
     and ``n_h >= 4``), matching Proposition 4's stratum-specific tuning.
+
+    Note on fold-assignment exchangeability: when ``power_tune=True`` and
+    ``crossfit=True``, exact finite-population unbiasedness requires that the
+    within-stratum fold partition be symmetric with respect to the unordered
+    sampled subset. Inside Monte Carlo loops where ``sampled_idx`` is sorted
+    (such as outputs of :meth:`StratumAllocationResult.sample_indices`), pass
+    ``seed=None`` or a fresh per-draw ``seed`` rather than reusing a fixed
+    integer seed across draws.
     """
     y_hat, y_gold, idx = _validate_srswor_inputs(
         y_hat_all, y_gold_sampled, sampled_idx, alpha
@@ -1158,6 +1242,14 @@ def _pairwise_inv_pi_apply(
         sum_gs_v = _sum_by_group(v_mat, gs_inv, n_gs)
         sum_gs_vtilde = _sum_by_group(v_tilde, gs_inv, n_gs)
 
+        bad_pair = (st_samp_counts == 1) & (st_pop_counts > 1)
+        if np.any(bad_pair):
+            bad_h = int(np.where(bad_pair)[0][0])
+            raise ValueError(
+                f"Stratum index {bad_h} has n_h=1 < N_h={int(st_pop_counts[bad_h])}; "
+                "pairwise positivity (pi_ij > 0) requires at least 2 sampled units per "
+                "non-singleton stratum."
+            )
         valid_pair = (st_samp_counts >= 2) & (st_pop_counts >= 2)
         pi_ab_st = np.where(
             valid_pair,
@@ -1181,14 +1273,20 @@ def _pairwise_inv_pi_apply(
     return inv_pi_s[:, None] * (sum_g_vtilde[g_s] - v_tilde)
 
 
-def _factorize_strata_for_ols(
+def _factorize_strata_full(
     strata_all: Optional[Sequence[Any]],
     idx: np.ndarray,
     pop_n: int,
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
-    """Factorize ``strata_all`` once and validate sampled positivity."""
+) -> Tuple[
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[List[Any]],
+]:
+    """Factorize ``strata_all`` once, returning population codes and labels."""
     if strata_all is None:
-        return None, None, None
+        return None, None, None, None, None
     strata_arr = np.asarray(strata_all)
     if strata_arr.shape != (pop_n,):
         raise ValueError("strata_all must have length N.")
@@ -1200,6 +1298,16 @@ def _factorize_strata_for_ols(
     if np.any(st_samp_counts == 0):
         zero_idx = int(np.where(st_samp_counts == 0)[0][0])
         raise ValueError(f"Stratum {labels[zero_idx]!r} has 0 sampled units.")
+    return st_inv, st_s, st_pop_counts, st_samp_counts, labels
+
+
+def _factorize_strata_for_ols(
+    strata_all: Optional[Sequence[Any]],
+    idx: np.ndarray,
+    pop_n: int,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Factorize ``strata_all`` once and validate sampled positivity."""
+    _, st_s, st_pop_counts, st_samp_counts, _ = _factorize_strata_full(strata_all, idx, pop_n)
     return st_s, st_pop_counts, st_samp_counts
 
 
@@ -1332,10 +1440,12 @@ def _dsl_ols_fwl(
     strata_all: Optional[Sequence[Any]],
     clusters: Optional[Sequence[Any]],
     non_psd_fallback: str,
+    lambda_weight: float = 1.0,
 ) -> DSLOlsResult:
     """Exact Frisch--Waugh--Lovell (FWL) fixed-effect DSL OLS (Case A, Case B, or Both)."""
     pop_n, k = x_hat_raw.shape
     n = int(idx.size)
+    lam = float(lambda_weight)
     if n <= k:
         raise ValueError(f"Gold sample size n={n} must exceed number of slope parameters k={k}.")
 
@@ -1420,7 +1530,33 @@ def _dsl_ols_fwl(
         g_cov = gram_gold_ipw_fe_inv @ g_meat @ gram_gold_ipw_fe_inv
     gold_se = np.sqrt(np.maximum(np.diag(g_cov), 0.0))
 
-    st_s, st_pop_counts, st_samp_counts = _factorize_strata_for_ols(strata_all, idx, pop_n)
+    st_inv, st_s, st_pop_counts, st_samp_counts, st_labels = _factorize_strata_full(
+        strata_all, idx, pop_n
+    )
+
+    strata_refines_fe = False
+    strata_matches_fe = False
+    if x_has_error and st_s is not None and st_inv is not None:
+        assert st_pop_counts is not None and st_samp_counts is not None and st_labels is not None
+        bad_singleton = (st_samp_counts == 1) & (st_pop_counts > 1)
+        if np.any(bad_singleton):
+            bad_h = int(np.where(bad_singleton)[0][0])
+            raise ValueError(
+                f"Stratum {st_labels[bad_h]!r} has n_h=1 < N_h={int(st_pop_counts[bad_h])}; "
+                "pairwise positivity (pi_ij > 0) requires at least 2 sampled units per "
+                "non-singleton stratum when X has measurement error."
+            )
+        n_st = int(st_pop_counts.size)
+        g_min_per_st = np.full(n_st, g_cnt, dtype=int)
+        g_max_per_st = np.full(n_st, -1, dtype=int)
+        np.minimum.at(g_min_per_st, st_inv, g_inv)
+        np.maximum.at(g_max_per_st, st_inv, g_inv)
+        expected_pi_s = st_samp_counts[st_s] / st_pop_counts[st_s].astype(float)
+        strata_refines_fe = bool(
+            np.all(g_min_per_st == g_max_per_st)
+            and np.allclose(pi_s, expected_pi_s, rtol=1e-9, atol=1e-12)
+        )
+        strata_matches_fe = bool(strata_refines_fe and n_st == g_cnt)
 
     e_s = x_gold_raw - x_hat_raw[idx]
     r_s = y_gold - y_hat[idx]
@@ -1428,13 +1564,95 @@ def _dsl_ols_fwl(
     gram_hat_fwl = (xh_dot.T @ xh_dot) / float(pop_n)
     b_hat_fwl = (xh_dot.T @ yh_dot) / float(pop_n)
 
+    gram_gold_ipw = ((xg_fe_s.T * inv_pi_s) @ xg_fe_s) / float(pop_n)
+    gram_gold_ipw = 0.5 * (gram_gold_ipw + gram_gold_ipw.T)
+    b_gold_ipw = ((xg_fe_s * inv_pi_s[:, None]).T @ yg_fe_s) / float(pop_n)
+
     u_e: Optional[np.ndarray] = None
     u_r: Optional[np.ndarray] = None
+    e_t: Optional[np.ndarray] = None
+    r_t: Optional[np.ndarray] = None
+    u_et: Optional[np.ndarray] = None
+    u_rt: Optional[np.ndarray] = None
+    n_g_s = np.bincount(g_s, minlength=g_cnt)
     ng_s = n_g[g_s].astype(float)
 
     if not x_has_error:
-        gram_tilde = 0.5 * (gram_hat_fwl + gram_hat_fwl.T)
-        b_tilde = b_hat_fwl + ((xh_dot_s * inv_pi_s[:, None]).T @ r_s) / float(pop_n)
+        gram_dsl1 = 0.5 * (gram_hat_fwl + gram_hat_fwl.T)
+        b_dsl1 = b_hat_fwl + ((xh_dot_s * inv_pi_s[:, None]).T @ r_s) / float(pop_n)
+        if lam == 1.0:
+            gram_tilde = gram_dsl1
+            b_tilde = b_dsl1
+        else:
+            gram_tilde = (1.0 - lam) * gram_gold_ipw + lam * gram_dsl1
+            gram_tilde = 0.5 * (gram_tilde + gram_tilde.T)
+            b_tilde = (1.0 - lam) * b_gold_ipw + lam * b_dsl1
+    elif strata_refines_fe:
+        # Original Paper 1 FWL point moments (preserving full-pop xh_dot/yh_dot efficiency),
+        # computing the shift-invariant T_3 quadratic correction on within-group-HT-centered
+        # residuals e_t, r_t (algebraically identical to raw T_3 under fixed n_g, with zero
+        # catastrophic cancellation under large group-level LLM bias mu_c).
+        m_xe = ((xh_dot_s.T * inv_pi_s) @ e_s) / float(pop_n)
+        t2_mat = m_xe + m_xe.T
+
+        ng_f = np.maximum(n_g.astype(float), 1.0)
+        e_bar_g = _sum_by_group(e_s * inv_pi_s[:, None], g_s, g_cnt) / ng_f[:, None]
+        e_t = e_s - e_bar_g[g_s]
+        if y_has_error:
+            r_bar_g = np.bincount(g_s, weights=r_s * inv_pi_s, minlength=g_cnt) / ng_f
+            r_t = r_s - r_bar_g[g_s]
+        else:
+            r_t = np.zeros_like(r_s)
+
+        if strata_matches_fe:
+            scale_g = np.where(
+                (n_g_s >= 2) & (n_g >= 2),
+                (n_g - 1.0) / np.maximum(n_g_s - 1.0, 1.0),
+                0.0,
+            )
+            sc_s = scale_g[g_s]
+            t3_xx = ((e_t.T * sc_s) @ e_t) / float(pop_n)
+            t3_xy = ((e_t.T * sc_s) @ r_t) / float(pop_n) if y_has_error else np.zeros(k, dtype=float)
+        else:
+            diag_w = ((ng_s - 1.0) / ng_s) * inv_pi_s
+            off_w = 1.0 / ng_s
+            v_pack = np.column_stack([e_t, r_t]) if y_has_error else e_t
+            u_pack = _pairwise_inv_pi_apply(
+                v_pack,
+                g_s,
+                g_cnt,
+                inv_pi_s,
+                pop_n=pop_n,
+                n=n,
+                uniform_pi=False,
+                st_s=st_s,
+                st_pop_counts=st_pop_counts,
+                st_samp_counts=st_samp_counts,
+            )
+            u_et = u_pack[:, :k]
+            u_rt = u_pack[:, k] if y_has_error else None
+            t3_xx = ((e_t.T * diag_w) @ e_t - (e_t.T * off_w) @ u_et) / float(pop_n)
+            if y_has_error:
+                assert u_rt is not None
+                t3_xy = ((e_t.T * diag_w) @ r_t - (e_t.T * off_w) @ u_rt) / float(pop_n)
+            else:
+                t3_xy = np.zeros(k, dtype=float)
+
+        gram_dsl1 = gram_hat_fwl + t2_mat + t3_xx
+        gram_dsl1 = 0.5 * (gram_dsl1 + gram_dsl1.T)
+        b_dsl1 = (
+            b_hat_fwl
+            + ((e_s * inv_pi_s[:, None]).T @ yh_dot_s) / float(pop_n)
+            + (((xh_dot_s * inv_pi_s[:, None]).T @ r_s) / float(pop_n) if y_has_error else 0.0)
+            + t3_xy
+        )
+        if lam == 1.0:
+            gram_tilde = gram_dsl1
+            b_tilde = b_dsl1
+        else:
+            gram_tilde = (1.0 - lam) * gram_gold_ipw + lam * gram_dsl1
+            gram_tilde = 0.5 * (gram_tilde + gram_tilde.T)
+            b_tilde = (1.0 - lam) * b_gold_ipw + lam * b_dsl1
     else:
         m_xe = ((xh_dot_s.T * inv_pi_s) @ e_s) / float(pop_n)
         t2_mat = m_xe + m_xe.T
@@ -1464,15 +1682,21 @@ def _dsl_ols_fwl(
         else:
             t3_xy = np.zeros(k, dtype=float)
 
-        gram_tilde = gram_hat_fwl + t2_mat + t3_xx
-        gram_tilde = 0.5 * (gram_tilde + gram_tilde.T)
-
-        b_tilde = (
+        gram_dsl1 = gram_hat_fwl + t2_mat + t3_xx
+        gram_dsl1 = 0.5 * (gram_dsl1 + gram_dsl1.T)
+        b_dsl1 = (
             b_hat_fwl
             + ((e_s * inv_pi_s[:, None]).T @ yh_dot_s) / float(pop_n)
             + (((xh_dot_s * inv_pi_s[:, None]).T @ r_s) / float(pop_n) if y_has_error else 0.0)
             + t3_xy
         )
+        if lam == 1.0:
+            gram_tilde = gram_dsl1
+            b_tilde = b_dsl1
+        else:
+            gram_tilde = (1.0 - lam) * gram_gold_ipw + lam * gram_dsl1
+            gram_tilde = 0.5 * (gram_tilde + gram_tilde.T)
+            b_tilde = (1.0 - lam) * b_gold_ipw + lam * b_dsl1
 
     eigvals, eigvecs = np.linalg.eigh(gram_tilde)
     gram_min_eig = float(eigvals[0])
@@ -1480,9 +1704,6 @@ def _dsl_ols_fwl(
     pd_tol = 1e-8 * max_abs_eig
     gram_is_pd = gram_min_eig > pd_tol
 
-    gram_gold_ipw = ((xg_fe_s.T * inv_pi_s) @ xg_fe_s) / float(pop_n)
-    gram_gold_ipw = 0.5 * (gram_gold_ipw + gram_gold_ipw.T)
-    b_gold_ipw = ((xg_fe_s * inv_pi_s[:, None]).T @ yg_fe_s) / float(pop_n)
     g_gold_min_eig = float(np.linalg.eigvalsh(gram_gold_ipw)[0])
 
     fallback_used = False
@@ -1538,71 +1759,248 @@ def _dsl_ols_fwl(
             coef = np.linalg.solve(gram_solve, b_tilde)
             gram_inv = (eigvecs * (1.0 / clipped_eigs)[None, :]) @ eigvecs.T
 
+    eff_lam = tau_used * lam
     psi_hat_all = xh_dot * (yh_dot - xh_dot @ coef)[:, None]
-    if not x_has_error:
-        d_s = xh_dot_s * r_s[:, None]
-    elif tau_used == 0.0:
-        d_s = xg_fe_s * (yg_fe_s - xg_fe_s @ coef)[:, None]
-    else:
-        assert u_e is not None
+
+    if x_has_error and strata_refines_fe:
+        assert e_t is not None and r_t is not None
+        psi_gold_fe_s = xg_fe_s * (yg_fe_s - xg_fe_s @ coef)[:, None]
         e_dot_beta = e_s @ coef
         xh_dot_beta = xh_dot_s @ coef
-        d_full = (
+        d_lin = (
             e_s * (yh_dot_s - xh_dot_beta)[:, None]
             + xh_dot_s * (r_s - e_dot_beta)[:, None]
         )
-        # Exact vectorized Hajek LOO projection reusing u_e = W E_s and u_r = W r_s.
-        s_loo_e = u_e * pi_s[:, None]
-        s_loo_eb = s_loo_e @ coef
-        c_diag = ((ng_s - 1.0) / ng_s)[:, None]
-        c_off = (1.0 / ng_s)[:, None]
-        d_full -= c_diag * (e_s * e_dot_beta[:, None]) - c_off * (
-            e_s * s_loo_eb[:, None] + s_loo_e * e_dot_beta[:, None]
-        )
-        if y_has_error:
-            assert u_r is not None
-            s_loo_r = u_r * pi_s
-            d_full += c_diag * (e_s * r_s[:, None]) - c_off * (
-                e_s * s_loo_r[:, None] + s_loo_e * r_s[:, None]
+        w_t = (r_t - (e_t @ coef)) if y_has_error else -(e_t @ coef)
+
+        if strata_matches_fe:
+            q3_s = e_t * w_t[:, None]
+            q3_sum_g = _sum_by_group(q3_s, g_s, g_cnt)
+            theta3_g = np.where(
+                n_g_s[:, None] >= 2,
+                q3_sum_g / np.maximum(n_g_s[:, None] - 1.0, 1.0),
+                0.0,
+            )
+            delta3_g = np.where(n_g[:, None] >= 2, (n_g - 1.0)[:, None] * theta3_g, 0.0)
+
+            # Groups with n_g >= 3: exact FP jackknife for shift-invariant T_3 combined with d_lin.
+            c_jack_g = np.where(
+                n_g_s >= 3,
+                ((n_g - 1.0) / np.maximum(n_g.astype(float), 1.0))
+                * (n_g_s / np.maximum(n_g_s - 2.0, 1.0)),
+                0.0,
+            )
+            d_dsl1 = d_lin + c_jack_g[g_s, None] * q3_s
+            d_s = (
+                d_dsl1
+                if eff_lam == 1.0
+                else (1.0 - eff_lam) * psi_gold_fe_s + eff_lam * d_dsl1
+            )
+            meat_fp = _compute_meat_fp(
+                d_s,
+                pop_n=pop_n,
+                n=n,
+                p=k,
+                uniform_pi=False,
+                x_has_error=True,
+                pi_s=pi_s,
+                inv_pi_s=inv_pi_s,
+                st_s=st_s,
+                st_pop_counts=st_pop_counts,
+                st_samp_counts=st_samp_counts,
+                cl_s_compact=cl_s_compact,
+                n_clusters_s=n_clusters_s,
             )
 
-        if tau_used < 1.0:
-            psi_gold_fe_s = xg_fe_s * (yg_fe_s - xg_fe_s @ coef)[:, None]
-            d_s = (1.0 - tau_used) * psi_gold_fe_s + tau_used * d_full
+            # Groups with n_g == 2 and N_g > 2: add shift-invariant group-level T_3 variance
+            # with finite-population correction (avoids 0 variance from symmetric 2-unit LOO
+            # and avoids the spurious O(mu_c) term of uncentered Hajek LOO).
+            mask2_g = (n_g_s == 2) & (n_g > 2)
+            if eff_lam != 0.0 and np.any(mask2_g):
+                w_tot = float(np.sum(np.maximum(n_g - 1.0, 0.0)))
+                theta3_bar = np.sum(delta3_g, axis=0) / max(w_tot, 1.0)
+                fpc_g = np.maximum(0.0, 1.0 - n_g_s / np.maximum(n_g.astype(float), 1.0))
+                if cl_s_compact is not None:
+                    g_is_2 = mask2_g[g_s]
+                    u2_unit = np.zeros((n, k), dtype=float)
+                    if np.any(g_is_2):
+                        gs2 = g_s[g_is_2]
+                        u2_unit[g_is_2] = (
+                            0.5
+                            * eff_lam
+                            * ((n_g[gs2] - 1.0) * np.sqrt(fpc_g[gs2]))[:, None]
+                            * (theta3_g[gs2] - theta3_bar[None, :])
+                        )
+                    u2_cl = _sum_by_group(u2_unit, cl_s_compact, n_clusters_s)
+                    meat_fp = meat_fp + (
+                        (float(n_clusters_s) / float(max(1, n_clusters_s - 1)))
+                        * (u2_cl.T @ u2_cl)
+                        / float(pop_n * pop_n)
+                    )
+                else:
+                    n2_active = int(np.sum(mask2_g))
+                    dof2 = (float(n2_active) / float(n2_active - 1)) if n2_active >= 2 else 1.0
+                    dt2 = eff_lam * (theta3_g[mask2_g] - theta3_bar[None, :])
+                    w2 = ((n_g[mask2_g] - 1.0) ** 2) * fpc_g[mask2_g] * dof2
+                    meat_fp = meat_fp + ((dt2.T * w2) @ dt2) / float(pop_n * pop_n)
         else:
-            d_s = d_full
+            # Strict sub-group stratification: shift-invariant Hajek LOO projection of T_3 on (e_t, r_t).
+            assert u_et is not None
+            u_wt = (u_rt - (u_et @ coef)) if (y_has_error and u_rt is not None) else -(u_et @ coef)
+            s_loo_et = u_et * pi_s[:, None]
+            s_loo_wt = u_wt * pi_s
+            c_diag = ((ng_s - 1.0) / ng_s)[:, None]
+            c_off = (1.0 / ng_s)[:, None]
+            d_quad = c_diag * (e_t * w_t[:, None]) - c_off * (
+                e_t * s_loo_wt[:, None] + s_loo_et * w_t[:, None]
+            )
+            d_dsl1 = d_lin + d_quad
+            d_s = (
+                d_dsl1
+                if eff_lam == 1.0
+                else (1.0 - eff_lam) * psi_gold_fe_s + eff_lam * d_dsl1
+            )
+            meat_fp = _compute_meat_fp(
+                d_s,
+                pop_n=pop_n,
+                n=n,
+                p=k,
+                uniform_pi=False,
+                x_has_error=True,
+                pi_s=pi_s,
+                inv_pi_s=inv_pi_s,
+                st_s=st_s,
+                st_pop_counts=st_pop_counts,
+                st_samp_counts=st_samp_counts,
+                cl_s_compact=cl_s_compact,
+                n_clusters_s=n_clusters_s,
+            )
+            diag_w_r = ((ng_s - 1.0) / ng_s) * inv_pi_s
+            off_w_r = 1.0 / ng_s
+            t3_row = (diag_w_r[:, None] * (e_t * w_t[:, None])) - (
+                off_w_r[:, None] * (e_t * u_wt[:, None])
+            )
+            delta3_g = _sum_by_group(t3_row, g_s, g_cnt)
 
-    meat_fp = _compute_meat_fp(
-        d_s,
-        pop_n=pop_n,
-        n=n,
-        p=k,
-        uniform_pi=uniform_pi,
-        x_has_error=x_has_error,
-        pi_s=pi_s,
-        inv_pi_s=inv_pi_s,
-        st_s=st_s,
-        st_pop_counts=st_pop_counts,
-        st_samp_counts=st_samp_counts,
-        cl_s_compact=cl_s_compact,
-        n_clusters_s=n_clusters_s,
-    )
+        # Shift-invariant superpopulation variance via Law of Total Variance (or exact cluster score).
+        if cl_inv is not None:
+            cl_min_g = np.full(g_cnt, n_clusters_pop, dtype=int)
+            cl_max_g = np.full(g_cnt, -1, dtype=int)
+            np.minimum.at(cl_min_g, g_inv, cl_inv)
+            np.maximum.at(cl_max_g, g_inv, cl_inv)
+            if bool(np.all(cl_min_g == cl_max_g)):
+                m_hat_g = _sum_by_group(psi_hat_all, g_inv, g_cnt)
+                d_lin_g = _sum_by_group(d_lin * inv_pi_s[:, None], g_s, g_cnt)
+                m_gold_g = _sum_by_group(psi_gold_fe_s * inv_pi_s[:, None], g_s, g_cnt)
+                m_g = eff_lam * (m_hat_g + d_lin_g + delta3_g) + (1.0 - eff_lam) * m_gold_g
+                m_cl = _sum_by_group(m_g, cl_min_g, n_clusters_pop)
+                meat_super = (
+                    (float(n_clusters_pop) / float(max(1, n_clusters_pop - 1)))
+                    * (m_cl.T @ m_cl)
+                    / float(pop_n * pop_n)
+                )
+            else:
+                u_cl_hat = _sum_by_group(psi_hat_all, cl_inv, n_clusters_pop)
+                meat_pop_cl = (
+                    (float(n_clusters_pop) / float(max(1, n_clusters_pop - 1)))
+                    * (u_cl_hat.T @ u_cl_hat)
+                    / float(pop_n * pop_n)
+                )
+                meat_super = meat_fp + meat_pop_cl
+        else:
+            ng_f = np.maximum(n_g.astype(float), 1.0)
+            xg_bar_g = _sum_by_group(x_gold_raw * inv_pi_s[:, None], g_s, g_cnt) / ng_f[:, None]
+            yg_bar_g = np.bincount(g_s, weights=y_gold * inv_pi_s, minlength=g_cnt) / ng_f
+            xg_t = x_gold_raw - xg_bar_g[g_s]
+            ug_t = (y_gold - yg_bar_g[g_s]) - (xg_t @ coef)
+            pop_scale_g = np.where(
+                n_g_s >= 2, n_g_s / np.maximum(n_g_s - 1.0, 1.0), 0.0
+            )
+            s_pop = pop_scale_g[g_s, None] * (xg_t * ug_t[:, None])
+            meat_pop = (
+                ((s_pop.T * inv_pi_s) @ s_pop)
+                / float(pop_n * pop_n)
+                * (float(pop_n) / float(max(1, pop_n - g_cnt - k)))
+            )
+            meat_super = meat_fp + meat_pop
+    else:
+        psi_gold_fe_s = xg_fe_s * (yg_fe_s - xg_fe_s @ coef)[:, None]
+        if not x_has_error:
+            d_dsl1 = xh_dot_s * r_s[:, None]
+            d_s = d_dsl1 if eff_lam == 1.0 else (
+                (1.0 - eff_lam) * psi_gold_fe_s + eff_lam * d_dsl1
+            )
+        elif eff_lam == 0.0:
+            d_s = psi_gold_fe_s
+        else:
+            assert u_e is not None
+            e_dot_beta = e_s @ coef
+            xh_dot_beta = xh_dot_s @ coef
+            d_full = (
+                e_s * (yh_dot_s - xh_dot_beta)[:, None]
+                + xh_dot_s * (r_s - e_dot_beta)[:, None]
+            )
+            # Exact vectorized Hajek LOO projection reusing u_e = W E_s and u_r = W r_s.
+            s_loo_e = u_e * pi_s[:, None]
+            s_loo_eb = s_loo_e @ coef
+            c_diag = ((ng_s - 1.0) / ng_s)[:, None]
+            c_off = (1.0 / ng_s)[:, None]
+            d_full -= c_diag * (e_s * e_dot_beta[:, None]) - c_off * (
+                e_s * s_loo_eb[:, None] + s_loo_e * e_dot_beta[:, None]
+            )
+            if y_has_error:
+                assert u_r is not None
+                s_loo_r = u_r * pi_s
+                d_full += c_diag * (e_s * r_s[:, None]) - c_off * (
+                    e_s * s_loo_r[:, None] + s_loo_e * r_s[:, None]
+                )
+
+            # Remove the degree-2 U-statistic off-diagonal double-count per group so that
+            # sum_{i=1}^N psi_tilde[i](beta_hat) == 0 identically (fixes O(mu_c^4) superpop
+            # and unstratified non-uniform HT SE blowup under group-level bias).
+            u_w = (u_r - (u_e @ coef)) if y_has_error else -(u_e @ coef)
+            off_row = -c_off * (e_s * u_w[:, None])
+            t3_off_g = _sum_by_group(off_row, g_s, g_cnt)
+            n_hat_g = np.bincount(g_s, weights=inv_pi_s, minlength=g_cnt)
+            d_full = d_full - (t3_off_g / np.maximum(n_hat_g[:, None], 1e-12))[g_s]
+
+            if eff_lam != 1.0:
+                d_s = (1.0 - eff_lam) * psi_gold_fe_s + eff_lam * d_full
+            else:
+                d_s = d_full
+
+        meat_fp = _compute_meat_fp(
+            d_s,
+            pop_n=pop_n,
+            n=n,
+            p=k,
+            uniform_pi=uniform_pi,
+            x_has_error=x_has_error or (eff_lam != 1.0),
+            pi_s=pi_s,
+            inv_pi_s=inv_pi_s,
+            st_s=st_s,
+            st_pop_counts=st_pop_counts,
+            st_samp_counts=st_samp_counts,
+            cl_s_compact=cl_s_compact,
+            n_clusters_s=n_clusters_s,
+        )
+
+        psi_tilde = eff_lam * psi_hat_all.copy()
+        psi_tilde[idx] += d_s * inv_pi_s[:, None]
+        if cl_inv is not None:
+            u_cl = _sum_by_group(psi_tilde, cl_inv, n_clusters_pop)
+            meat_super = (
+                (float(n_clusters_pop) / float(max(1, n_clusters_pop - 1)))
+                * (u_cl.T @ u_cl)
+                / float(pop_n * pop_n)
+            )
+        else:
+            meat_super = (psi_tilde.T @ psi_tilde) / float(pop_n * pop_n)
 
     cov_fp = gram_inv @ meat_fp @ gram_inv
     cov_fp = 0.5 * (cov_fp + cov_fp.T)
     se_fp = np.sqrt(np.maximum(np.diag(cov_fp), 0.0))
 
-    psi_tilde = tau_used * psi_hat_all.copy()
-    psi_tilde[idx] += d_s * inv_pi_s[:, None]
-    if cl_inv is not None:
-        u_cl = _sum_by_group(psi_tilde, cl_inv, n_clusters_pop)
-        meat_super = (
-            (float(n_clusters_pop) / float(max(1, n_clusters_pop - 1)))
-            * (u_cl.T @ u_cl)
-            / float(pop_n * pop_n)
-        )
-    else:
-        meat_super = (psi_tilde.T @ psi_tilde) / float(pop_n * pop_n)
     cov_super = gram_inv @ meat_super @ gram_inv
     cov_super = 0.5 * (cov_super + cov_super.T)
     se_super = np.sqrt(np.maximum(np.diag(cov_super), 0.0))
@@ -1659,6 +2057,7 @@ def _dsl_ols_fwl(
         alpha=float(alpha),
         n_fe_groups=g_cnt,
         n_clusters=n_clusters_s,
+        lambda_weight=lam,
     )
 
 
@@ -1672,6 +2071,7 @@ def dsl_ols_regression(
     alpha: float = 0.05,
     *,
     add_intercept: bool = True,
+    lambda_weight: float = 1.0,
     fpc: bool = True,
     strata_all: Optional[Sequence[Any]] = None,
     fe_groups: Optional[Sequence[Any]] = None,
@@ -1679,7 +2079,11 @@ def dsl_ols_regression(
     feature_names: Optional[Sequence[str]] = None,
     non_psd_fallback: str = "shrink_to_gold",
 ) -> DSLOlsResult:
-    """Debiased moment-equation OLS (Egami et al. 2023, 2026) with optional FWL FE and clusters."""
+    """Debiased moment-equation OLS (Egami et al. 2023, 2026) with optional power tuning, FWL FE, and clusters."""
+    if isinstance(lambda_weight, bool) or not math.isfinite(float(lambda_weight)):
+        raise ValueError(f"lambda_weight must be a finite real number, got {lambda_weight!r}.")
+    lam = float(lambda_weight)
+
     x_hat_raw = _as_2d_design(X_all, "X_all")
     y_hat = np.asarray(y_all_hat, dtype=float)
     idx = np.asarray(sampled_idx, dtype=int)
@@ -1745,7 +2149,7 @@ def dsl_ols_regression(
         pi = np.asarray(pi_all, dtype=float)
         if pi.shape != (pop_n,) or not np.all(np.isfinite(pi)) or np.any(pi <= 0.0) or np.any(pi > 1.0):
             raise ValueError("pi_all must be a length-N finite array with values in (0, 1].")
-        uniform_pi = bool(np.allclose(pi, pi[0]))
+        uniform_pi = bool(np.allclose(pi, float(n) / float(pop_n)))
 
     if fe_groups is not None:
         if feature_names is None:
@@ -1774,6 +2178,7 @@ def dsl_ols_regression(
             strata_all=strata_all,
             clusters=clusters,
             non_psd_fallback=non_psd_fallback,
+            lambda_weight=lam,
         )
 
     if add_intercept:
@@ -1808,7 +2213,9 @@ def dsl_ols_regression(
     cl_inv, n_clusters_pop, cl_s_compact, n_clusters_s = _factorize_clusters_for_ols(
         clusters, idx, pop_n
     )
-    st_s, st_pop_counts, st_samp_counts = _factorize_strata_for_ols(strata_all, idx, pop_n)
+    st_s, st_pop_counts, st_samp_counts = _factorize_strata_for_ols(
+        strata_all, idx, pop_n
+    )
 
     pi_s = pi[idx]
     inv_pi_s = 1.0 / pi_s
@@ -1863,20 +2270,21 @@ def dsl_ols_regression(
 
     gram_hat = (x_hat.T @ x_hat) / float(pop_n)
     b_hat = (x_hat.T @ y_hat) / float(pop_n)
+    gram_gold_ipw = ((x_gold.T * inv_pi_s) @ x_gold) / float(pop_n)
+    gram_gold_ipw = 0.5 * (gram_gold_ipw + gram_gold_ipw.T)
+    b_gold_ipw = np.sum((x_gold * y_gold[:, None]) * inv_pi_s[:, None], axis=0) / float(pop_n)
 
-    if not x_has_error:
+    if not x_has_error and lam == 1.0:
         gram_tilde = 0.5 * (gram_hat + gram_hat.T)
         diff_y = (y_gold - y_hat_s) * inv_pi_s
         b_tilde = b_hat + (x_hat_s.T @ diff_y) / float(pop_n)
     else:
-        gram_diff = (
-            (x_gold.T * inv_pi_s) @ x_gold - (x_hat_s.T * inv_pi_s) @ x_hat_s
-        ) / float(pop_n)
-        gram_tilde = gram_hat + gram_diff
+        gram_hat_ipw = ((x_hat_s.T * inv_pi_s) @ x_hat_s) / float(pop_n)
+        gram_tilde = lam * (gram_hat - gram_hat_ipw) + gram_gold_ipw
         gram_tilde = 0.5 * (gram_tilde + gram_tilde.T)
 
-        xy_diff = (x_gold * y_gold[:, None] - x_hat_s * y_hat_s[:, None]) * inv_pi_s[:, None]
-        b_tilde = b_hat + np.sum(xy_diff, axis=0) / float(pop_n)
+        b_hat_ipw = np.sum((x_hat_s * y_hat_s[:, None]) * inv_pi_s[:, None], axis=0) / float(pop_n)
+        b_tilde = lam * (b_hat - b_hat_ipw) + b_gold_ipw
 
     eigvals, eigvecs = np.linalg.eigh(gram_tilde)
     gram_min_eig = float(eigvals[0])
@@ -1888,9 +2296,6 @@ def dsl_ols_regression(
     warning_msg: Optional[str] = None
     tau_used = 1.0
 
-    gram_gold_ipw = ((x_gold.T * inv_pi_s) @ x_gold) / float(pop_n)
-    gram_gold_ipw = 0.5 * (gram_gold_ipw + gram_gold_ipw.T)
-    b_gold_ipw = np.sum((x_gold * y_gold[:, None]) * inv_pi_s[:, None], axis=0) / float(pop_n)
     g_gold_min_eig = float(np.linalg.eigvalsh(gram_gold_ipw)[0])
 
     need_fallback = (not gram_is_pd) or (
@@ -1942,10 +2347,11 @@ def dsl_ols_regression(
             coef = np.linalg.solve(gram_solve, b_tilde)
             gram_inv = (eigvecs * (1.0 / clipped_eigs)[None, :]) @ eigvecs.T
 
+    eff_lam = tau_used * lam
     psi_hat_all = x_hat * (y_hat - x_hat @ coef)[:, None]
     psi_hat_s = psi_hat_all[idx]
     psi_gold_s = x_gold * (y_gold - x_gold @ coef)[:, None]
-    d_s = psi_gold_s - tau_used * psi_hat_s
+    d_s = psi_gold_s - eff_lam * psi_hat_s
 
     meat_fp = _compute_meat_fp(
         d_s,
@@ -1953,7 +2359,7 @@ def dsl_ols_regression(
         n=n,
         p=p,
         uniform_pi=uniform_pi,
-        x_has_error=x_has_error,
+        x_has_error=x_has_error or (eff_lam != 1.0),
         pi_s=pi_s,
         inv_pi_s=inv_pi_s,
         st_s=st_s,
@@ -1967,7 +2373,7 @@ def dsl_ols_regression(
     cov_fp = 0.5 * (cov_fp + cov_fp.T)
     se_fp = np.sqrt(np.maximum(np.diag(cov_fp), 0.0))
 
-    psi_tilde = tau_used * psi_hat_all.copy()
+    psi_tilde = eff_lam * psi_hat_all.copy()
     psi_tilde[idx] += d_s * inv_pi_s[:, None]
     if cl_inv is not None:
         u_cl = _sum_by_group(psi_tilde, cl_inv, n_clusters_pop)
@@ -2027,6 +2433,366 @@ def dsl_ols_regression(
         df=df,
         alpha=float(alpha),
         n_clusters=n_clusters_s,
+        lambda_weight=lam,
+    )
+
+
+def _iv_fit_2sls_hc1(
+    x_mat: np.ndarray,
+    y: np.ndarray,
+    z_mat: np.ndarray,
+    *,
+    weights: Optional[np.ndarray] = None,
+    fpc_factor: float = 1.0,
+    cluster_codes: Optional[np.ndarray] = None,
+    n_clusters: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Standard (optionally weighted) 2SLS fit with HC1 or CR1 cluster-robust covariance."""
+    n, p = x_mat.shape
+    if weights is None:
+        m_zz = (z_mat.T @ z_mat) / float(n)
+        m_zx = (z_mat.T @ x_mat) / float(n)
+        m_zy = (z_mat.T @ y) / float(n)
+    else:
+        w_sum = float(np.sum(weights))
+        w_norm = weights * (float(n) / max(w_sum, 1e-15))
+        m_zz = ((z_mat.T * w_norm) @ z_mat) / float(n)
+        m_zx = ((z_mat.T * w_norm) @ x_mat) / float(n)
+        m_zy = ((z_mat.T * w_norm) @ y) / float(n)
+    m_zz = 0.5 * (m_zz + m_zz.T)
+    try:
+        w_mat = np.linalg.inv(m_zz)
+    except np.linalg.LinAlgError:
+        w_mat = np.linalg.pinv(m_zz)
+
+    b_proj = m_zx.T @ w_mat  # (p, L)
+    a_mat = b_proj @ m_zx  # (p, p)
+    a_mat = 0.5 * (a_mat + a_mat.T)
+    rhs = b_proj @ m_zy
+    try:
+        coef = np.linalg.solve(a_mat, rhs)
+        a_inv = np.linalg.inv(a_mat)
+    except np.linalg.LinAlgError:
+        coef = np.linalg.lstsq(a_mat, rhs, rcond=None)[0]
+        a_inv = np.linalg.pinv(a_mat)
+
+    resid = y - x_mat @ coef
+    z_proj = z_mat @ b_proj.T  # (n, p)
+    scores = z_proj * resid[:, None]
+    if weights is not None:
+        w_sum = float(np.sum(weights))
+        w_norm = weights * (float(n) / max(w_sum, 1e-15))
+        scores = scores * w_norm[:, None]
+
+    if cluster_codes is not None and n_clusters >= 2:
+        cl_scores = _sum_by_group(scores, cluster_codes, n_clusters)
+        cr1_scale = (float(n_clusters) / float(n_clusters - 1)) * (
+            float(n - 1) / float(max(1, n - p))
+        )
+        meat = ((cl_scores.T @ cl_scores) / float(n)) * cr1_scale
+    else:
+        df_scale = float(n) / float(max(1, n - p))
+        meat = ((scores.T @ scores) / float(n)) * df_scale
+    cov = fpc_factor * (a_inv @ meat @ a_inv) / float(n)
+    cov = 0.5 * (cov + cov.T)
+    se = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    return coef, se, cov
+
+
+def dsl_iv_2sls(
+    X_all: Sequence[Any],
+    y_all_hat: Sequence[float],
+    Z_inst: Sequence[Any],
+    y_gold_sampled: Optional[Sequence[float]],
+    sampled_idx: Sequence[int],
+    X_gold_sampled: Optional[Sequence[Any]] = None,
+    pi_all: Optional[Sequence[float]] = None,
+    alpha: float = 0.05,
+    *,
+    add_intercept: bool = True,
+    lambda_weight: float = 1.0,
+    fpc: bool = True,
+    strata_all: Optional[Sequence[Any]] = None,
+    clusters: Optional[Sequence[Any]] = None,
+    feature_names: Optional[Sequence[str]] = None,
+) -> DSLIvResult:
+    """Debiased 2SLS/IV moment estimation with exact external instruments ``Z_inst``.
+
+    Supports compressed outcomes (``y_gold_sampled``), compressed endogenous or
+    exogenous regressors (``X_gold_sampled``), or both, for both just-identified
+    (``L == p``) and over-identified (``L > p``) instrument matrices. Because
+    ``Z_inst`` is exact on all ``N`` documents, both ``M_ZX`` and ``M_Zy`` are
+    linear in the compressed variables (zero quadratic bias and guaranteed PSD
+    2SLS Gram ``M_ZX^T (Z^T Z / N)^{-1} M_ZX``).
+    """
+    if isinstance(lambda_weight, bool) or not math.isfinite(float(lambda_weight)):
+        raise ValueError(f"lambda_weight must be a finite real number, got {lambda_weight!r}.")
+    lam = float(lambda_weight)
+
+    x_hat_raw = _as_2d_design(X_all, "X_all")
+    z_raw = _as_2d_design(Z_inst, "Z_inst")
+    y_hat = np.asarray(y_all_hat, dtype=float)
+    idx = np.asarray(sampled_idx, dtype=int)
+
+    pop_n = int(y_hat.size)
+    if x_hat_raw.shape[0] != pop_n:
+        raise ValueError(
+            f"X_all has {x_hat_raw.shape[0]} rows, expected N={pop_n} to match y_all_hat."
+        )
+    if z_raw.shape[0] != pop_n:
+        raise ValueError(
+            f"Z_inst has {z_raw.shape[0]} rows, expected N={pop_n} to match y_all_hat."
+        )
+    if y_hat.ndim != 1 or not np.all(np.isfinite(y_hat)):
+        raise ValueError("y_all_hat must be a 1D sequence of finite values.")
+    if idx.ndim != 1 or idx.size < 2 or idx.size > pop_n:
+        raise ValueError(f"sampled_idx must be 1D with 2 <= n <= N={pop_n}.")
+    if np.any(idx < 0) or np.any(idx >= pop_n) or np.unique(idx).size != idx.size:
+        raise ValueError("sampled_idx must contain unique indices in [0, N-1].")
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
+
+    n = int(idx.size)
+    if y_gold_sampled is None:
+        if X_gold_sampled is None:
+            raise ValueError(
+                "At least one of y_gold_sampled or X_gold_sampled must be provided."
+            )
+        y_gold = y_hat[idx].copy()
+        y_has_error = False
+    else:
+        y_gold = np.asarray(y_gold_sampled, dtype=float)
+        if y_gold.ndim != 1 or y_gold.size != n or not np.all(np.isfinite(y_gold)):
+            raise ValueError("y_gold_sampled must be 1D of length n with finite values.")
+        y_has_error = bool(np.any(np.abs(y_gold - y_hat[idx]) > 0.0))
+
+    if X_gold_sampled is None:
+        x_gold_raw = x_hat_raw[idx].copy()
+        x_has_error = False
+    else:
+        x_gold_raw = _as_2d_design(X_gold_sampled, "X_gold_sampled")
+        if x_gold_raw.shape != (n, x_hat_raw.shape[1]):
+            raise ValueError(
+                f"X_gold_sampled shape {x_gold_raw.shape} does not match "
+                f"(n={n}, k={x_hat_raw.shape[1]})."
+            )
+        x_has_error = True
+
+    if x_has_error and y_has_error:
+        case = "both"
+    elif x_has_error:
+        case = "covariate"
+    else:
+        case = "outcome"
+
+    k_raw = x_hat_raw.shape[1]
+    if add_intercept:
+        x_hat = np.column_stack([np.ones(pop_n, dtype=float), x_hat_raw])
+        x_gold = np.column_stack([np.ones(n, dtype=float), x_gold_raw])
+        z_mat = np.column_stack([np.ones(pop_n, dtype=float), z_raw])
+        if feature_names is None:
+            names = tuple(["intercept"] + [f"x{j}" for j in range(k_raw)])
+        else:
+            if len(feature_names) != k_raw:
+                raise ValueError(
+                    f"feature_names length {len(feature_names)} != raw X columns {k_raw}."
+                )
+            names = tuple(["intercept"] + [str(nm) for nm in feature_names])
+    else:
+        x_hat = x_hat_raw.copy()
+        x_gold = x_gold_raw.copy()
+        z_mat = z_raw.copy()
+        if feature_names is None:
+            names = tuple(f"x{j}" for j in range(k_raw))
+        else:
+            if len(feature_names) != k_raw:
+                raise ValueError(
+                    f"feature_names length {len(feature_names)} != X columns {k_raw}."
+                )
+            names = tuple(str(nm) for nm in feature_names)
+
+    p = int(x_hat.shape[1])
+    n_inst = int(z_mat.shape[1])
+    if n_inst < p:
+        raise ValueError(
+            f"Under-identified 2SLS system: number of instruments L={n_inst} < parameters p={p}."
+        )
+    if n <= p:
+        raise ValueError(
+            f"Gold sample size n={n} must exceed number of regression parameters p={p}."
+        )
+
+    if pi_all is None:
+        pi = np.full(pop_n, n / float(pop_n), dtype=float)
+        uniform_pi = True
+    else:
+        pi = np.asarray(pi_all, dtype=float)
+        if pi.shape != (pop_n,) or not np.all(np.isfinite(pi)) or np.any(pi <= 0.0) or np.any(pi > 1.0):
+            raise ValueError("pi_all must be a length-N finite array with values in (0, 1].")
+        uniform_pi = bool(np.allclose(pi, float(n) / float(pop_n)))
+
+    cl_inv, n_clusters_pop, cl_s_compact, n_clusters_s = _factorize_clusters_for_ols(
+        clusters, idx, pop_n
+    )
+    st_s, st_pop_counts, st_samp_counts = _factorize_strata_for_ols(
+        strata_all, idx, pop_n
+    )
+
+    pi_s = pi[idx]
+    inv_pi_s = 1.0 / pi_s
+    x_hat_s = x_hat[idx]
+    y_hat_s = y_hat[idx]
+    z_s = z_mat[idx]
+
+    naive_coef, naive_se, _ = _iv_fit_2sls_hc1(
+        x_hat,
+        y_hat,
+        z_mat,
+        fpc_factor=1.0,
+        cluster_codes=cl_inv,
+        n_clusters=n_clusters_pop,
+    )
+    fpc_scalar = max(0.0, 1.0 - n / float(pop_n)) if (fpc and uniform_pi) else 1.0
+    if uniform_pi:
+        gold_coef, gold_se, _ = _iv_fit_2sls_hc1(
+            x_gold,
+            y_gold,
+            z_s,
+            fpc_factor=fpc_scalar if fpc else 1.0,
+            cluster_codes=cl_s_compact,
+            n_clusters=n_clusters_s,
+        )
+    else:
+        gold_coef, gold_se, _ = _iv_fit_2sls_hc1(
+            x_gold,
+            y_gold,
+            z_s,
+            weights=inv_pi_s,
+            fpc_factor=1.0,
+            cluster_codes=cl_s_compact,
+            n_clusters=n_clusters_s,
+        )
+
+    m_zz = (z_mat.T @ z_mat) / float(pop_n)
+    m_zz = 0.5 * (m_zz + m_zz.T)
+    try:
+        w_mat = np.linalg.inv(m_zz)
+    except np.linalg.LinAlgError:
+        w_mat = np.linalg.pinv(m_zz)
+
+    m_zx_hat = (z_mat.T @ x_hat) / float(pop_n)
+    m_zy_hat = (z_mat.T @ y_hat) / float(pop_n)
+    m_zx_gold = ((z_s.T * inv_pi_s) @ x_gold) / float(pop_n)
+    m_zy_gold = ((z_s.T * inv_pi_s) @ y_gold) / float(pop_n)
+    m_zx_hat_s = ((z_s.T * inv_pi_s) @ x_hat_s) / float(pop_n)
+    m_zy_hat_s = ((z_s.T * inv_pi_s) @ y_hat_s) / float(pop_n)
+
+    if not x_has_error and lam == 1.0:
+        m_zx_tilde = m_zx_hat
+    else:
+        m_zx_tilde = lam * (m_zx_hat - m_zx_hat_s) + m_zx_gold
+
+    if not y_has_error and lam == 1.0:
+        m_zy_tilde = m_zy_hat
+    else:
+        m_zy_tilde = lam * (m_zy_hat - m_zy_hat_s) + m_zy_gold
+
+    b_proj = m_zx_tilde.T @ w_mat  # (p, L)
+    a_mat = b_proj @ m_zx_tilde  # (p, p)
+    a_mat = 0.5 * (a_mat + a_mat.T)
+    rhs = b_proj @ m_zy_tilde
+    try:
+        coef = np.linalg.solve(a_mat, rhs)
+        a_inv = np.linalg.inv(a_mat)
+    except np.linalg.LinAlgError:
+        coef = np.linalg.lstsq(a_mat, rhs, rcond=None)[0]
+        a_inv = np.linalg.pinv(a_mat)
+
+    z_proj_all = z_mat @ b_proj.T  # (N, p)
+    z_proj_s = z_proj_all[idx]
+    psi_hat_all = z_proj_all * (y_hat - x_hat @ coef)[:, None]
+    psi_hat_s = psi_hat_all[idx]
+    psi_gold_s = z_proj_s * (y_gold - x_gold @ coef)[:, None]
+    d_s = psi_gold_s - lam * psi_hat_s
+
+    meat_fp = _compute_meat_fp(
+        d_s,
+        pop_n=pop_n,
+        n=n,
+        p=p,
+        uniform_pi=uniform_pi,
+        x_has_error=True,
+        pi_s=pi_s,
+        inv_pi_s=inv_pi_s,
+        st_s=st_s,
+        st_pop_counts=st_pop_counts,
+        st_samp_counts=st_samp_counts,
+        cl_s_compact=cl_s_compact,
+        n_clusters_s=n_clusters_s,
+    )
+    cov_fp = a_inv @ meat_fp @ a_inv
+    cov_fp = 0.5 * (cov_fp + cov_fp.T)
+    se_fp = np.sqrt(np.maximum(np.diag(cov_fp), 0.0))
+
+    psi_tilde = lam * psi_hat_all.copy()
+    psi_tilde[idx] += d_s * inv_pi_s[:, None]
+    if cl_inv is not None:
+        u_cl = _sum_by_group(psi_tilde, cl_inv, n_clusters_pop)
+        meat_super = (
+            (float(n_clusters_pop) / float(max(1, n_clusters_pop - 1)))
+            * (u_cl.T @ u_cl)
+            / float(pop_n * pop_n)
+        )
+    else:
+        meat_super = (psi_tilde.T @ psi_tilde) / float(pop_n * pop_n)
+    cov_super = a_inv @ meat_super @ a_inv
+    cov_super = 0.5 * (cov_super + cov_super.T)
+    se_super = np.sqrt(np.maximum(np.diag(cov_super), 0.0))
+
+    cov_active = cov_fp if fpc else cov_super
+    se_active = se_fp if fpc else se_super
+
+    df = max(1, n_clusters_s - 1) if cl_s_compact is not None else max(1, n - p)
+    z_crit = float(norm_ppf(1.0 - alpha / 2.0))
+    t_crit = float(t_ppf(1.0 - alpha / 2.0, df=df))
+
+    ci_normal = np.column_stack([coef - z_crit * se_active, coef + z_crit * se_active])
+    ci_t = np.column_stack([coef - t_crit * se_active, coef + t_crit * se_active])
+    gold_ci_normal = np.column_stack([gold_coef - z_crit * gold_se, gold_coef + z_crit * gold_se])
+    gold_ci_t = np.column_stack([gold_coef - t_crit * gold_se, gold_coef + t_crit * gold_se])
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        var_ratio = np.where(gold_se > 0.0, (se_active ** 2) / (gold_se ** 2), np.nan)
+        label_savings = 1.0 - var_ratio
+
+    return DSLIvResult(
+        coef=coef,
+        se=se_active,
+        cov=cov_active,
+        ci_normal=ci_normal,
+        ci_t=ci_t,
+        se_finite_pop=se_fp,
+        se_superpop=se_super,
+        gold_only_coef=gold_coef,
+        gold_only_se=gold_se,
+        gold_only_ci_normal=gold_ci_normal,
+        gold_only_ci_t=gold_ci_t,
+        naive_plugin_coef=naive_coef,
+        naive_plugin_se=naive_se,
+        variance_ratio=var_ratio,
+        label_savings=label_savings,
+        feature_names=names,
+        case=case,
+        fpc_applied=bool(fpc),
+        n=n,
+        N=pop_n,
+        p=p,
+        n_instruments=n_inst,
+        overidentified=bool(n_inst > p),
+        df=df,
+        alpha=float(alpha),
+        n_clusters=n_clusters_s,
+        lambda_weight=lam,
     )
 
 
@@ -2038,8 +2804,17 @@ def gold_sample_size(
     alpha: float = 0.05,
     *,
     S_y_sq: Optional[float] = None,
+    sigma_gold_sq: float = 0.0,
+    reliability: Optional[float] = None,
 ) -> GoldSampleSizeResult:
-    """Finite-population SRSWOR gold sample-size and precision calculator."""
+    """Finite-population SRSWOR gold sample-size and precision calculator.
+
+    Optional ``sigma_gold_sq`` (average per-unit gold-label measurement variance
+    ``sigma_gold^2 >= 0``) or ``reliability`` (``rho_rel in (0, 1]``) reports
+    the maximum achievable label savings ``max_achievable_savings = rho_rel``
+    and the irreducible latent-truth variance floor
+    ``latent_variance_floor = sigma_gold_sq / N``.
+    """
     if S_e_sq < 0.0:
         raise ValueError(f"S_e_sq must be non-negative, got {S_e_sq!r}.")
     if isinstance(N, bool) or not isinstance(N, (int, np.integer)) or N < 2:
@@ -2048,6 +2823,17 @@ def gold_sample_size(
         raise ValueError("Specify exactly one of target_se or target_me.")
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
+    if isinstance(sigma_gold_sq, bool) or not math.isfinite(float(sigma_gold_sq)) or float(sigma_gold_sq) < 0.0:
+        raise ValueError(f"sigma_gold_sq must be finite and >= 0, got {sigma_gold_sq!r}.")
+    if reliability is not None:
+        if (
+            isinstance(reliability, bool)
+            or not math.isfinite(float(reliability))
+            or not (0.0 < float(reliability) <= 1.0)
+        ):
+            raise ValueError(f"reliability must lie in (0, 1], got {reliability!r}.")
+        if float(sigma_gold_sq) > 0.0:
+            raise ValueError("Specify at most one of sigma_gold_sq (> 0) or reliability.")
 
     z_crit = float(norm_ppf(1.0 - alpha / 2.0))
     if target_se is not None:
@@ -2100,6 +2886,22 @@ def gold_sample_size(
         labels_saved = None
         pct_saved = None
 
+    if reliability is not None:
+        rho_rel: Optional[float] = float(reliability)
+        eff_sigma_gold_sq = (
+            float((1.0 - rho_rel) * float(S_y_sq)) if S_y_sq is not None else 0.0
+        )
+    else:
+        eff_sigma_gold_sq = float(sigma_gold_sq)
+        if S_y_sq is not None and float(S_y_sq) > 0.0:
+            rho_rel = float(max(0.0, 1.0 - eff_sigma_gold_sq / float(S_y_sq)))
+        elif eff_sigma_gold_sq == 0.0:
+            rho_rel = 1.0
+        else:
+            rho_rel = None
+
+    latent_floor = float(eff_sigma_gold_sq / float(pop_n))
+
     return GoldSampleSizeResult(
         n_required=n_req,
         n_required_t=n_req_t,
@@ -2116,6 +2918,10 @@ def gold_sample_size(
         n_gold_only=n_gold,
         labels_saved=labels_saved,
         pct_labels_saved=pct_saved,
+        sigma_gold_sq=eff_sigma_gold_sq,
+        reliability=rho_rel,
+        max_achievable_savings=rho_rel,
+        latent_variance_floor=latent_floor,
     )
 
 
@@ -2135,7 +2941,12 @@ def dsl_ppipp_estimate(
     n_folds: int = 5,
     seed: Optional[int] = 0,
 ) -> Union[PowerTunedPPIResult, StratifiedDifferenceResult]:
-    """Convenience entry point for design-based PPI++ or stratified DSL inference."""
+    """Convenience entry point for design-based PPI++ or stratified DSL inference.
+
+    When ``crossfit=True`` inside Monte Carlo loops where ``sampled_idx`` is
+    sorted, pass ``seed=None`` or a fresh per-draw ``seed`` to preserve exact
+    fold-assignment exchangeability.
+    """
     if strata_all is not None:
         return stratified_difference_estimate(
             y_hat_all,
@@ -2162,6 +2973,7 @@ def dsl_ppipp_estimate(
 
 
 __all__ = [
+    "DSLIvResult",
     "DSLOlsResult",
     "DifferenceEstimateResult",
     "GoldSampleSizeResult",
@@ -2171,6 +2983,7 @@ __all__ = [
     "allocate_disagreement_strata",
     "allocate_group_stratified_sample",
     "difference_estimate_srswor",
+    "dsl_iv_2sls",
     "dsl_ols_regression",
     "dsl_ppipp_estimate",
     "gold_sample_size",

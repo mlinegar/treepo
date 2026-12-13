@@ -9,9 +9,16 @@ Provides core-light, ``numpy``-only statistical primitives for Audit 1:
   (``rho_{iu} = 0``) bias diagnostics (:func:`ht_document_failure_total`).
 - Finite-sample upper confidence limits: Clopper--Pearson
   (:func:`clopper_pearson_upper`), document-detection UCL (:func:`detection_ucl`),
-  Hoeffding (:func:`hoeffding_ucl`), Maurer--Pontil empirical Bernstein
+  single-call Binomial UCL & sample size (:func:`single_call_binomial_ucl`,
+  :func:`single_call_zero_event_sample_size`), exact finite-population
+  hypergeometric zero-event UCL & sample size
+  (:func:`hypergeometric_zero_event_ucl`,
+  :func:`hypergeometric_zero_event_sample_size`), Hoeffding
+  (:func:`hoeffding_ucl`), Maurer--Pontil empirical Bernstein
   (:func:`empirical_bernstein_ucl`), Waudby-Smith--Ramdas betting UCL
-  (:func:`wsr_betting_ucl`), and the minimax zero-failure floor
+  (:func:`wsr_betting_ucl`), exact binary-tree first-exit upper bound
+  (:func:`max_first_exit_bound`), economic cost-boundary ratio
+  (:func:`economic_cost_boundary_ratio`), and the minimax zero-failure floor
   (:func:`zero_failure_minimax_floor`).
 - Label-free cross-tree disagreement lower bound with paired document-cluster
   bootstrap CI (:func:`cross_tree_disagreement_bound`).
@@ -899,6 +906,222 @@ def zero_failure_minimax_floor(
     return float(f_max) * float(1.0 - alpha ** (1.0 / int(n)))
 
 
+def max_first_exit_bound(n_leaves: int, *, allow_repair: bool = True) -> int:
+    """Exact worst-case bound on first-exit failures ``F_T`` in a binary tree.
+
+    Args:
+        n_leaves: Number of leaves ``L >= 1`` in the binary compression tree.
+        allow_repair: When ``False`` (monotone / exact-merge trees without
+            downstream repair), first-exit failures form an antichain so
+            ``F_T <= L``. When ``True`` (general binary trees where an
+            insufficient child may be repaired upstream), ``F_T`` is bounded
+            by the maximum independent set size of a binary tree with ``L``
+            leaves, ``floor((4 * L - 1) / 3)`` (e.g., ``85`` for ``L = 64``).
+    """
+    if isinstance(n_leaves, bool) or not isinstance(n_leaves, (int, np.integer)) or n_leaves < 1:
+        raise ValueError(f"n_leaves must be an integer >= 1, got {n_leaves!r}.")
+    leaves = int(n_leaves)
+    if not allow_repair:
+        return leaves
+    return (4 * leaves - 1) // 3
+
+
+def single_call_binomial_ucl(
+    n_failures: int,
+    n_docs: int,
+    max_auditable_calls: int,
+    alpha: float = 0.05,
+) -> float:
+    """Exact 1-call-per-document Binomial UCL on ``E[F_T]`` (``F_bar``).
+
+    When each audited document draws 1 call uniformly from at most
+    ``M = max_auditable_calls`` auditable calls, the observed binary failure
+    indicator follows ``Bernoulli(p)`` with ``E[F_T] <= M * p``. Returns
+    ``min(M, M * clopper_pearson_upper(n_failures, n_docs, alpha))``.
+    """
+    if (
+        isinstance(max_auditable_calls, bool)
+        or not isinstance(max_auditable_calls, (int, np.integer))
+        or max_auditable_calls < 1
+    ):
+        raise ValueError(
+            f"max_auditable_calls must be an integer >= 1, got {max_auditable_calls!r}."
+        )
+    p_upper = clopper_pearson_upper(x=n_failures, n=n_docs, alpha=alpha)
+    bound = float(int(max_auditable_calls))
+    return float(min(bound, bound * p_upper))
+
+
+def single_call_zero_event_sample_size(
+    max_auditable_calls: int,
+    target_delta: float,
+    alpha: float = 0.05,
+) -> int:
+    """Smallest document count ``n`` achieving ``single_call_binomial_ucl(0, n, M, alpha) <= target_delta``.
+
+    Attains the Proposition 2(iii) minimax zero-failure floor (e.g., ``1916``
+    for ``M = 64`` exact-merge leaves and ``3804`` for ``M = 127`` calls at
+    ``target_delta = 0.10, alpha = 0.05``).
+    """
+    if (
+        isinstance(max_auditable_calls, bool)
+        or not isinstance(max_auditable_calls, (int, np.integer))
+        or max_auditable_calls < 1
+    ):
+        raise ValueError(
+            f"max_auditable_calls must be an integer >= 1, got {max_auditable_calls!r}."
+        )
+    if not math.isfinite(float(target_delta)) or float(target_delta) <= 0.0:
+        raise ValueError(f"target_delta must be finite and positive, got {target_delta!r}.")
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
+
+    m_int = int(max_auditable_calls)
+    delta = float(target_delta)
+    if delta >= float(m_int):
+        return 1
+    p_req = delta / float(m_int)
+    n = max(1, int(math.ceil(math.log(float(alpha)) / math.log1p(-p_req))))
+    while n > 1 and single_call_binomial_ucl(0, n - 1, m_int, alpha=alpha) <= delta:
+        n -= 1
+    while single_call_binomial_ucl(0, n, m_int, alpha=alpha) > delta:
+        n += 1
+    return int(n)
+
+
+def _hypergeom_log_p0(pop_n: int, n_bad: int, n_draw: int) -> float:
+    """Exact ``log Pr(HyperGeom(pop_n, n_bad, n_draw) == 0)``."""
+    if n_bad <= 0:
+        return 0.0
+    if n_bad > pop_n - n_draw:
+        return float("-inf")
+    return (
+        math.lgamma(pop_n - n_bad + 1)
+        - math.lgamma(pop_n - n_bad - n_draw + 1)
+        - math.lgamma(pop_n + 1)
+        + math.lgamma(pop_n - n_draw + 1)
+    )
+
+
+def hypergeometric_zero_event_ucl(
+    n_docs: int,
+    population_size: int,
+    alpha: float = 0.05,
+) -> float:
+    """Exact finite-population WOR root-checking UCL at zero observed failures.
+
+    Given ``x = 0`` observed failures in an SRSWOR sample of ``n_docs`` documents
+    from a corpus of ``N = population_size`` documents, returns ``D^+ / N`` where
+    ``D^+`` is the largest integer count of failing documents in ``{0, ..., N - n}``
+    with ``Pr(HyperGeom(N, D^+, n) = 0) > alpha``.
+    """
+    if (
+        isinstance(population_size, bool)
+        or not isinstance(population_size, (int, np.integer))
+        or population_size < 1
+    ):
+        raise ValueError(
+            f"population_size must be an integer >= 1, got {population_size!r}."
+        )
+    pop_n = int(population_size)
+    if (
+        isinstance(n_docs, bool)
+        or not isinstance(n_docs, (int, np.integer))
+        or n_docs < 1
+        or n_docs > pop_n
+    ):
+        raise ValueError(
+            f"n_docs must be an integer in [1, {pop_n}], got {n_docs!r}."
+        )
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
+
+    n_int = int(n_docs)
+    if n_int == pop_n:
+        return 0.0
+
+    log_alpha = math.log(float(alpha))
+    lo = 0
+    hi = pop_n - n_int
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _hypergeom_log_p0(pop_n, mid, n_int) > log_alpha:
+            lo = mid
+        else:
+            hi = mid - 1
+    return float(lo) / float(pop_n)
+
+
+def hypergeometric_zero_event_sample_size(
+    population_size: int,
+    target_delta: float,
+    alpha: float = 0.05,
+) -> int:
+    """Smallest SRSWOR sample size ``n`` achieving ``hypergeometric_zero_event_ucl(n, N, alpha) <= target_delta``."""
+    if (
+        isinstance(population_size, bool)
+        or not isinstance(population_size, (int, np.integer))
+        or population_size < 1
+    ):
+        raise ValueError(
+            f"population_size must be an integer >= 1, got {population_size!r}."
+        )
+    if not math.isfinite(float(target_delta)) or not (0.0 <= float(target_delta) <= 1.0):
+        raise ValueError(f"target_delta must lie in [0, 1], got {target_delta!r}.")
+    if not math.isfinite(float(alpha)) or not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}.")
+
+    pop_n = int(population_size)
+    delta = float(target_delta)
+    if delta >= 1.0:
+        return 1
+    if delta == 0.0:
+        return pop_n
+
+    lo = 1
+    hi = pop_n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if hypergeometric_zero_event_ucl(mid, pop_n, alpha=alpha) <= delta + 1e-15:
+            hi = mid
+        else:
+            lo = mid + 1
+    return int(lo)
+
+
+def economic_cost_boundary_ratio(
+    rho: float,
+    target_delta: float,
+    audit_cost_per_doc: float,
+    root_cost: float,
+) -> float:
+    """Cost-efficiency boundary ratio ``psi(rho; delta) * (C_aud / c_root)``.
+
+    Computes ``psi(rho; delta) = rho * ln(1 / (1 - delta)) / ln(1 / (1 - rho * delta))``
+    scaled by the per-document audit-to-root cost ratio ``audit_cost_per_doc / root_cost``.
+    Values below ``1.0`` indicate call-level auditing is strictly cheaper than direct
+    root-level checking at the same zero-event certification target ``target_delta``.
+    """
+    rho_f = float(rho)
+    delta_f = float(target_delta)
+    c_aud = float(audit_cost_per_doc)
+    c_root = float(root_cost)
+    if not math.isfinite(rho_f) or not (0.0 < rho_f <= 1.0):
+        raise ValueError(f"rho must lie in (0, 1], got {rho!r}.")
+    if not math.isfinite(delta_f) or not (0.0 < delta_f < 1.0):
+        raise ValueError(f"target_delta must lie in (0, 1), got {target_delta!r}.")
+    if not math.isfinite(c_aud) or c_aud < 0.0:
+        raise ValueError(f"audit_cost_per_doc must be finite and >= 0, got {audit_cost_per_doc!r}.")
+    if not math.isfinite(c_root) or c_root <= 0.0:
+        raise ValueError(f"root_cost must be finite and positive, got {root_cost!r}.")
+
+    if rho_f == 1.0:
+        psi = 1.0
+    else:
+        psi = (rho_f * (-math.log1p(-delta_f))) / (-math.log1p(-rho_f * delta_f))
+    return float(psi * (c_aud / c_root))
+
+
 def cross_tree_disagreement_bound(
     preds_a: Sequence[float],
     preds_b: Sequence[float],
@@ -1155,10 +1378,16 @@ __all__ = [
     "compute_first_exit_indicators",
     "cross_tree_disagreement_bound",
     "detection_ucl",
+    "economic_cost_boundary_ratio",
     "empirical_bernstein_ucl",
     "hoeffding_ucl",
     "ht_document_failure_total",
+    "hypergeometric_zero_event_sample_size",
+    "hypergeometric_zero_event_ucl",
+    "max_first_exit_bound",
     "sample_tree_call_audit",
+    "single_call_binomial_ucl",
+    "single_call_zero_event_sample_size",
     "wsr_betting_ucl",
     "zero_failure_minimax_floor",
 ]

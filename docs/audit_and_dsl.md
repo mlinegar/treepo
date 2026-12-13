@@ -6,18 +6,23 @@ statistical auditing and design-based inference framework for frozen C-Trees:
 - **Audit 1 (`treepo.audit`)**: exact pathwise first-exit failure accounting,
   Horvitz--Thompson call-audit totals with uncovered-call bias diagnostics,
   finite-sample upper confidence limits (Clopper--Pearson, document-detection,
-  Hoeffding, empirical Bernstein, Waudby-Smith--Ramdas betting, minimax floor),
-  label-free cross-tree disagreement lower bounds, and per-document call-audit
-  sampling over `FitResult` or persisted trace/audit artifacts.
+  single-call Binomial UCL & sample size, exact finite-population hypergeometric
+  zero-event UCL & sample size, Hoeffding, empirical Bernstein, Waudby-Smith--Ramdas
+  betting, exact binary-tree first-exit upper bound, economic cost-boundary
+  ratio, minimax floor), label-free cross-tree disagreement lower bounds, and
+  per-document call-audit sampling over `FitResult` or persisted trace/audit
+  artifacts.
 - **Audit 2 (`treepo.dsl`)**: finite-population design-based statistical
   inference (generalized difference / DSL and PPI++ / GREG) pairing frozen
   C-Tree predictions over all $N$ documents with a probability sample of $n$
   gold-labeled documents — covering means, subgroup contrasts, K-fold cross-fit
   PPI++, disagreement-stratified estimation (with optional per-stratum power
   tuning), moment-equation OLS (Case A outcome, Case B covariate, and Both)
-  with exact Frisch--Waugh--Lovell (FWL) fixed effects and optional
-  cluster-robust sandwich standard errors, plus a finite-population gold
-  sample-size calculator.
+  with optional power tuning (`lambda_weight`), exact Frisch--Waugh--Lovell
+  (FWL) fixed effects, and cluster-robust sandwich standard errors, debiased
+  just-identified & over-identified 2SLS/IV (`dsl_iv_2sls`), plus a
+  finite-population gold sample-size calculator with noisy-gold reliability
+  ceilings.
 - **Zero-SciPy core (`treepo._math_stats`)**: pure-Python exact regularized
   incomplete beta, Acklam + Halley `norm_ppf` (preserving lower-tail symmetry
   down to $10^{-100}$), AS109 + Halley `beta_ppf`, and Cornish--Fisher
@@ -129,6 +134,12 @@ approximation) and reject non-finite inputs:
 | `hoeffding_ucl(f_hats, kappa, alpha=0.05)` | $\mathbb{E}[F_T]$ | $\bar{\widehat{F}} + \kappa \sqrt{\log(1/\alpha) / (2n)}$ for $0 \le \widehat{F}_i \le \kappa$ (callers clamp with `min(1.0, ucl)` when bounding probability $\delta_T$). |
 | `empirical_bernstein_ucl(values, upper_bound, alpha=0.05)` | Mean in $[0, B]$ | Maurer--Pontil (2009, Thm. 4): $\min\!\bigl(B,\, \bar{X} + \sqrt{2 s^2 \log(2/\alpha)/n} + \tfrac{7 B \log(2/\alpha)}{3(n-1)}\bigr)$. |
 | `wsr_betting_ucl(values, upper_bound, alpha=0.05, *, population_size=None)` | Mean in $[0, B]$ | Waudby-Smith--Ramdas (2024, JRSS-B) predictable-mixture betting martingale inverted via safeguarded Brent root-finding; supports exact finite-population without-replacement sampling when `population_size=N` (enforcing the deterministic ceiling $(\sum X_i + (N - n)B)/N$). |
+| `single_call_binomial_ucl(n_failures, n_docs, max_auditable_calls, alpha=0.05)` | $\mathbb{E}[F_T]$ ($\bar{F}$) | Exact 1-call-per-doc Binomial UCL: $\min\!\bigl(M,\, M \cdot p^+(x, n, \alpha)\bigr)$ when each audited doc inspects 1 call drawn uniformly from at most $M =$ `max_auditable_calls` auditable calls. |
+| `single_call_zero_event_sample_size(max_auditable_calls, target_delta, alpha=0.05)` | Required $n$ | Smallest $n$ with `single_call_binomial_ucl(0, n, M, alpha) <= target_delta`, attaining the Prop. 2(iii) minimax floor (e.g., `1916` for $M=64$ exact-merge trees and `3804` for $M=127$ general binary trees at $\delta=0.10, \alpha=0.05$). |
+| `hypergeometric_zero_event_ucl(n_docs, population_size, alpha=0.05)` | Finite-pop $D/N$ | Exact WOR root-checking UCL at $x = 0$: $D^+/N$ where $D^+$ is the largest failure count with $\Pr(\text{HyperGeom}(N, D^+, n) = 0) > \alpha$. |
+| `hypergeometric_zero_event_sample_size(population_size, target_delta, alpha=0.05)` | Required WOR $n$ | Smallest SRSWOR $n$ with `hypergeometric_zero_event_ucl(n, N, alpha) <= target_delta` (e.g., `27` docs for $N=235, \delta=0.10, \alpha=0.05$ vs. `29` i.i.d.). |
+| `max_first_exit_bound(n_leaves, *, allow_repair=True)` | Max $F_T$ | Exact worst-case $F_T$ on any binary tree with $L$ leaves: $L$ when `allow_repair=False` (antichain / exact-merge bound) and $\lfloor (4L - 1) / 3 \rfloor$ when `allow_repair=True` (max independent set, e.g., `85` for $L=64$). |
+| `economic_cost_boundary_ratio(rho, target_delta, audit_cost_per_doc, root_cost)` | Cost ratio | $\psi(\rho; \delta) \cdot (C_{\mathrm{aud}} / c_{\mathrm{root}})$ with $\psi(\rho; \delta) = \frac{\rho \ln(1 / (1 - \delta))}{\ln(1 / (1 - \rho \delta))}$; values $< 1$ indicate call-level auditing beats direct root checking at target $\delta$. |
 | `zero_failure_minimax_floor(f_max, n, alpha=0.05)` | Minimax floor | $F_{\max}(1 - \alpha^{1/n})$: sharp lower bound on any valid $(1-\alpha)$ zero-failure UCL for $\mathbb{E}[F_T]$ on $[0, F_{\max}]$. |
 
 ### 5. Label-Free Cross-Tree Disagreement Lower Bound (`cross_tree_disagreement_bound`)
@@ -211,7 +222,9 @@ $r_{\mathrm{cf}, i} = Y_i + \widehat{\lambda}_k(\bar{\widehat{Y}} - \widehat{Y}_
     leave-training-fold-out centering within each stratum when `crossfit=True`
     and $n_h \ge 4$), protecting against heteroskedastic strata where the frozen
     proxy is noisy ($\lambda_h \to 0$) while preserving full variance reduction
-    in accurate strata ($\lambda_h \to 1$).
+    in accurate strata ($\lambda_h \to 1$). Inside Monte Carlo loops with sorted
+    indices (such as `alloc.sample_indices(rng)`), pass `seed=None` or a fresh
+    per-draw `seed` to keep fold assignments exchangeable.
 - `dsl_ppipp_estimate(y_hat_all, y_gold_sampled, sampled_idx, *, strata_all=None, alpha=0.05, power_tune=False, clip_lambda=True, crossfit=True, n_folds=5, seed=0)`:
   Dispatches cleanly by sampling design: when `strata_all is not None`, routes
   to `stratified_difference_estimate` (forwarding `power_tune`, `crossfit`,
@@ -219,10 +232,14 @@ $r_{\mathrm{cf}, i} = Y_i + \widehat{\lambda}_k(\bar{\widehat{Y}} - \widehat{Y}_
   `power_tuned_ppi_srswor`. **Never pass unequal-probability stratified indices
   into SRSWOR `power_tuned_ppi_srswor` without `strata_all`.**
 
-### 4. Debiased Moment-Equation OLS, Exact FWL Fixed Effects, and Cluster-Robust SEs (`dsl_ols_regression`)
+### 4. Debiased Moment-Equation OLS, Exact FWL Fixed Effects, Power Tuning, and Cluster-Robust SEs (`dsl_ols_regression`)
 
-`dsl_ols_regression(X_all, y_all_hat, y_gold_sampled, sampled_idx, X_gold_sampled=None, pi_all=None, alpha=0.05, *, add_intercept=True, fpc=True, strata_all=None, fe_groups=None, clusters=None, feature_names=None, non_psd_fallback="shrink_to_gold")`
-solves the debiased linear moment equation across three error regimes:
+`dsl_ols_regression(X_all, y_all_hat, y_gold_sampled, sampled_idx, X_gold_sampled=None, pi_all=None, alpha=0.05, *, add_intercept=True, lambda_weight=1.0, fpc=True, strata_all=None, fe_groups=None, clusters=None, feature_names=None, non_psd_fallback="shrink_to_gold")`
+solves the power-tuned debiased linear moment equation
+
+$$\frac{1}{N}\sum_{i=1}^N \lambda \widehat{\psi}_i(\beta) + \frac{1}{N}\sum_{i \in S} \frac{1}{\pi_i}\bigl(\psi_i(\beta) - \lambda \widehat{\psi}_i(\beta)\bigr) = 0$$
+
+across three error regimes:
 
 - **Case A (`case="outcome"`, `X_gold_sampled=None`)**: compressed outcome
   $\widehat{Y}$, exact covariates $X$.
@@ -231,6 +248,9 @@ solves the debiased linear moment equation across three error regimes:
 - **Both (`case="both"`)**: both $\widehat{X}$ and $\widehat{Y}$ carry
   compression error.
 
+Setting `lambda_weight=1.0` (the default) recovers standard DSL; setting
+`lambda_weight=0.0` recovers gold-only IPW OLS.
+
 Key statistical features:
 
 1. **Exact FWL fixed effects (`fe_groups=`)**: projects out group dummies via
@@ -238,11 +258,22 @@ Key statistical features:
    $U$-statistic correction ($T_{3,xx}$, $T_{3,xy}$) and Hájek leave-one-out
    influence projection in $O(N + n k^2)$ time using algebraic sum identities.
    Pairwise inclusion probabilities $\pi_{ij}$ are exact under both uniform
-   SRSWOR and arbitrary stratified SRSWOR (`strata_all` provided, including
+   SRSWOR (`pi_all` constant and equal to $n/N$; constant-$\pi$ Poisson samples
+   with $n/N \neq \pi_0$ automatically stay on the unequal/Poisson path) and
+   arbitrary stratified SRSWOR (`strata_all` provided, including
    group-stratified designs from `allocate_group_stratified_sample(fe_groups, n_total, min_per_group=2)`
-   as well as cross-cutting strata). Always pass `strata_all` whenever gold
-   sampling is stratified; omitting `strata_all` with non-uniform `pi_all`
-   uses the independent-pair approximation $\pi_{ij} \approx \pi_i \pi_j$.
+   as well as sub-group or cross-cutting strata). When `X` has error, any
+   non-singleton stratum with $n_h = 1 < N_h$ raises `ValueError` (violating
+   pairwise positivity $\pi_{ij} > 0$). When `strata_all` aligns with or refines
+   `fe_groups` (fixed $n_g$ per FE group), $T_3$ and its variance are computed
+   with shift-invariant within-group-centered residuals (exact finite-population
+   jackknife for $n_g \ge 3$ and shift-invariant group-level variance for
+   $n_g = 2$), eliminating $O(\mu_c)$ and $O(\mu_c^4)$ SE inflation under
+   group-level proxy bias $\mu_c$. In unstratified / non-refining designs, the
+   degree-2 $U$-statistic off-diagonal double-count is centered per group so
+   $\sum_{i=1}^N \tilde{\psi}_i(\widehat{\beta}) = 0$ identically before forming
+   `se_superpop` and non-uniform unstratified HT meat. Always pass `strata_all`
+   whenever gold sampling is stratified.
 2. **Non-PD / near-singular Case B Gram safeguard (`non_psd_fallback`)**: in
    small gold samples with noisy compressed covariates, the debiased Gram matrix
    $\widetilde{G}$ can become indefinite or near-singular
@@ -270,9 +301,28 @@ Key statistical features:
    superpopulation + sampling variance). Both vectors are always reported on
    `DSLOlsResult`.
 
-### 5. Gold Sample-Size Calculator (`gold_sample_size`)
+### 5. Debiased 2SLS / Instrumental Variables (`dsl_iv_2sls`)
 
-`gold_sample_size(S_e_sq, N, target_se=None, target_me=None, alpha=0.05, *, S_y_sq=None)`
+`dsl_iv_2sls(X_all, y_all_hat, Z_inst, y_gold_sampled, sampled_idx, X_gold_sampled=None, pi_all=None, alpha=0.05, *, add_intercept=True, lambda_weight=1.0, fpc=True, strata_all=None, clusters=None, feature_names=None)`
+implements exact linear moment debiasing for just-identified ($L = p$) and
+over-identified ($L > p$) 2SLS/IV regressions when outcomes, endogenous
+regressors, or both are measured from compressed trees and external instruments
+`Z_inst` are exact on all $N$ documents:
+
+$$\widetilde{M}_{ZX} = \lambda \widehat{M}_{ZX} + \frac{1}{N}\sum_{i \in S}\frac{1}{\pi_i} Z_i(X_i - \lambda \widehat{X}_i)^\top, \qquad \widetilde{M}_{Zy} = \lambda \widehat{M}_{Zy} + \frac{1}{N}\sum_{i \in S}\frac{1}{\pi_i} Z_i(Y_i - \lambda \widehat{Y}_i),$$
+
+$$\widehat{\beta}_{\mathrm{IV}} = \bigl(\widetilde{M}_{ZX}^\top W \widetilde{M}_{ZX}\bigr)^{-1}\widetilde{M}_{ZX}^\top W \widetilde{M}_{Zy}, \qquad W = \left(\frac{1}{N} Z^\top Z\right)^{-1}.$$
+
+Because `Z_inst` is exact, both cross-moments are linear (zero quadratic error
+and a guaranteed positive-semidefinite 2SLS bread), eliminating bias even under
+instrument-correlated non-classical measurement error. The returned `DSLIvResult`
+provides finite-population, superpopulation, stratified, and cluster-robust
+sandwich SEs, `n_instruments`, `overidentified`, and gold-only / naive-plugin
+2SLS baselines.
+
+### 6. Gold Sample-Size Calculator (`gold_sample_size`)
+
+`gold_sample_size(S_e_sq, N, target_se=None, target_me=None, alpha=0.05, *, S_y_sq=None, sigma_gold_sq=0.0, reliability=None)`
 (also aliased as `gold_sample_size_calculator`) computes the exact finite-population
 SRSWOR gold budget:
 
@@ -280,7 +330,12 @@ $$n_{\mathrm{req}} = \left\lceil \frac{n_0}{1 + n_0 / N} \right\rceil, \qquad n_
 
 plus `n_required_t` (iteratively calibrated to the $t_{n-1}$ critical value)
 and, when `S_y_sq` is supplied, `n_gold_only`, `labels_saved`, and
-`pct_labels_saved`.
+`pct_labels_saved`. Passing optional gold-label noise variance `sigma_gold_sq`
+($\bar{\sigma}_{\mathrm{gold}}^2 \ge 0$) or gold reliability `reliability`
+($\rho_{\mathrm{rel}} \in (0, 1]$) additionally reports
+`max_achievable_savings` ($\rho_{\mathrm{rel}} = 1 - \bar{\sigma}_{\mathrm{gold}}^2 / S_Y^2$)
+and the irreducible latent-truth variance floor
+`latent_variance_floor` ($\bar{\sigma}_{\mathrm{gold}}^2 / N$).
 
 ---
 

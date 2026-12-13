@@ -6,9 +6,9 @@ import itertools
 import json
 import math
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -27,10 +27,16 @@ from treepo.audit import (
     compute_first_exit_indicators,
     cross_tree_disagreement_bound,
     detection_ucl,
+    economic_cost_boundary_ratio,
     empirical_bernstein_ucl,
     hoeffding_ucl,
     ht_document_failure_total,
+    hypergeometric_zero_event_sample_size,
+    hypergeometric_zero_event_ucl,
+    max_first_exit_bound,
     sample_tree_call_audit,
+    single_call_binomial_ucl,
+    single_call_zero_event_sample_size,
     wsr_betting_ucl,
     zero_failure_minimax_floor,
 )
@@ -38,6 +44,7 @@ from treepo.dsl import (
     allocate_disagreement_strata,
     allocate_group_stratified_sample,
     difference_estimate_srswor,
+    dsl_iv_2sls,
     dsl_ols_regression,
     dsl_ppipp_estimate,
     gold_sample_size,
@@ -612,7 +619,10 @@ def test_fused_local_law_audit_and_fast_node_audit_exact_parity() -> None:
                 {"node_id": f"l_{j}", "text": f"x {j}", "metadata": {"proxy_loss": 0.1 * (j + 1), "oracle_loss": 0.12 * (j + 1)}}
                 for j in range(8)
             ],
-            merge_metadata_fn=lambda l, r, lv, pos: {"proxy_loss": 0.05 * lv, "oracle_loss": 0.07 * lv},
+            merge_metadata_fn=lambda left, right, lv, pos: {
+                "proxy_loss": 0.05 * lv,
+                "oracle_loss": 0.07 * lv,
+            },
             metadata={"idx": i},
         )
         for i in range(4)
@@ -653,3 +663,385 @@ def test_fused_local_law_audit_and_fast_node_audit_exact_parity() -> None:
                 assert fused["influence_weighted_overlap"][k] == pytest.approx(v, rel=1e-12, abs=1e-12)
             else:
                 assert fused["influence_weighted_overlap"][k] == v
+
+
+def test_fwl_group_stratified_shift_invariance_nc2_mu5() -> None:
+    """BUG 2 regression: group-stratified FWL SE stays shift-invariant at n_c=2, mu_c=5, sigma=0.5."""
+    rng = np.random.default_rng(1201)
+    n_groups = 40
+    per_g = 10
+    pop_n = n_groups * per_g
+    fe_groups = np.repeat(np.arange(n_groups), per_g)
+    x_true = rng.normal(0.0, 0.5, size=pop_n)
+    y_true = 2.0 * x_true + np.repeat(rng.normal(0.0, 1.0, size=n_groups), per_g) + rng.normal(
+        0.0, 0.5, size=pop_n
+    )
+
+    alloc = allocate_group_stratified_sample(fe_groups, n_total=2 * n_groups, min_per_group=2)
+    pi_all = alloc.pi_all()
+    idx = alloc.sample_indices(rng)
+
+    # Pure T_3: constant per-group shift mu_c = 5 (and heterogeneous shifts) must leave coef & SEs bit-for-bit invariant
+    r0 = dsl_ols_regression(
+        np.zeros(pop_n),
+        np.zeros(pop_n),
+        y_true[idx],
+        idx,
+        X_gold_sampled=x_true[idx],
+        pi_all=pi_all,
+        strata_all=alloc.strata_all,
+        fe_groups=fe_groups,
+        fpc=True,
+    )
+    mu_shift = np.repeat(np.full(n_groups, 5.0), per_g)
+    nu_shift = np.repeat(rng.normal(-4.0, 2.0, size=n_groups), per_g)
+    r5 = dsl_ols_regression(
+        -mu_shift,
+        -nu_shift,
+        y_true[idx],
+        idx,
+        X_gold_sampled=x_true[idx],
+        pi_all=pi_all,
+        strata_all=alloc.strata_all,
+        fe_groups=fe_groups,
+        fpc=True,
+    )
+    assert np.allclose(r0.coef, r5.coef, atol=1e-12)
+    assert np.allclose(r0.se_finite_pop, r5.se_finite_pop, atol=1e-12)
+    assert np.allclose(r0.se_superpop, r5.se_superpop, atol=1e-12)
+    assert r5.se_finite_pop[0] < 0.35
+
+    # Strict refinement: 2 sub-strata inside each FE group (fixed n_g per FE group)
+    n_g_ref = 10
+    per_g_ref = 20
+    pop_ref = n_g_ref * per_g_ref
+    fe_ref = np.repeat(np.arange(n_g_ref), per_g_ref)
+    st_ref = fe_ref * 2 + (np.tile(np.arange(per_g_ref), n_g_ref) >= 8).astype(int)
+    st_pop = np.bincount(st_ref)
+    pi_ref = (4.0 / st_pop)[st_ref]
+    idx_ref = np.sort(
+        np.concatenate(
+            [rng.choice(np.where(st_ref == h)[0], size=4, replace=False) for h in range(st_pop.size)]
+        )
+    )
+    x_ref = rng.normal(0.0, 0.8, size=pop_ref)
+    y_ref = 1.8 * x_ref + np.repeat(rng.normal(0.0, 1.0, size=n_g_ref), per_g_ref) + rng.normal(
+        0.0, 0.6, size=pop_ref
+    )
+    rr0 = dsl_ols_regression(
+        np.zeros(pop_ref),
+        np.zeros(pop_ref),
+        y_ref[idx_ref],
+        idx_ref,
+        X_gold_sampled=x_ref[idx_ref],
+        pi_all=pi_ref,
+        strata_all=st_ref,
+        fe_groups=fe_ref,
+        fpc=True,
+    )
+    rr5 = dsl_ols_regression(
+        np.full(pop_ref, -5.0),
+        np.full(pop_ref, 6.0),
+        y_ref[idx_ref],
+        idx_ref,
+        X_gold_sampled=x_ref[idx_ref],
+        pi_all=pi_ref,
+        strata_all=st_ref,
+        fe_groups=fe_ref,
+        fpc=True,
+    )
+    assert np.allclose(rr0.coef, rr5.coef, atol=1e-12)
+    assert np.allclose(rr0.se_finite_pop, rr5.se_finite_pop, atol=1e-12)
+    assert np.allclose(rr0.se_superpop, rr5.se_superpop, atol=1e-12)
+
+
+def test_fwl_superpop_and_nonuniform_pi_no_mu5_explosion() -> None:
+    """BUG 1 regression: FWL fpc=False superpop SE and non-uniform pi SE do not blow up at mu_c=5."""
+    rng = np.random.default_rng(1202)
+    n_groups = 10
+    per_g = 100
+    pop_n = n_groups * per_g
+    fe_groups = np.repeat(np.arange(n_groups), per_g)
+    x_true = rng.normal(0.0, 1.5, size=pop_n) + np.repeat(rng.normal(0.0, 1.0, size=n_groups), per_g)
+    y_true = 2.0 * x_true + np.repeat(rng.normal(0.0, 2.0, size=n_groups), per_g) + rng.normal(
+        0.0, 1.0, size=pop_n
+    )
+    x_hat5 = x_true - 5.0 - rng.normal(0.0, 0.3, size=pop_n)
+    y_hat = y_true + rng.normal(0.0, 0.3, size=pop_n)
+
+    # 1. Group-stratified with fpc=False stays O(1/sqrt(n)) even at mu_c = 5
+    alloc = allocate_group_stratified_sample(fe_groups, n_total=400, min_per_group=10)
+    idx_gs = alloc.sample_indices(rng)
+    r_gs0 = dsl_ols_regression(
+        np.zeros(pop_n),
+        np.zeros(pop_n),
+        y_true[idx_gs],
+        idx_gs,
+        X_gold_sampled=x_true[idx_gs],
+        pi_all=alloc.pi_all(),
+        strata_all=alloc.strata_all,
+        fe_groups=fe_groups,
+        fpc=False,
+    )
+    r_gs5 = dsl_ols_regression(
+        np.full(pop_n, -5.0),
+        np.zeros(pop_n),
+        y_true[idx_gs],
+        idx_gs,
+        X_gold_sampled=x_true[idx_gs],
+        pi_all=alloc.pi_all(),
+        strata_all=alloc.strata_all,
+        fe_groups=fe_groups,
+        fpc=False,
+    )
+    assert r_gs5.se[0] == pytest.approx(r_gs0.se[0], abs=1e-12)
+    assert r_gs5.se_superpop[0] < 0.15
+
+    # 2. Unstratified SRSWOR with fpc=False at mu_c=5 does not explode by O(mu_c^2)
+    idx_srs = np.sort(rng.choice(pop_n, size=400, replace=False))
+    r_srs5 = dsl_ols_regression(
+        np.full(pop_n, -5.0),
+        np.zeros(pop_n),
+        y_true[idx_srs],
+        idx_srs,
+        X_gold_sampled=x_true[idx_srs],
+        fe_groups=fe_groups,
+        fpc=False,
+    )
+    assert r_srs5.se_superpop[0] < 0.35
+
+    # 3. Non-uniform pi_all without strata_all stays well-calibrated (no uncentered O(mu_c^4) explosion)
+    pi_nu = np.where(fe_groups < 5, 0.30, 0.50)
+    idx_nu = np.sort(
+        np.concatenate(
+            [
+                rng.choice(np.where(fe_groups == g)[0], size=(30 if g < 5 else 50), replace=False)
+                for g in range(n_groups)
+            ]
+        )
+    )
+    r_nu = dsl_ols_regression(
+        x_hat5,
+        y_hat,
+        y_true[idx_nu],
+        idx_nu,
+        X_gold_sampled=x_true[idx_nu],
+        pi_all=pi_nu,
+        fe_groups=fe_groups,
+        fpc=True,
+    )
+    assert r_nu.se_finite_pop[0] < 0.45
+    assert r_nu.se_superpop[0] < 0.60
+
+
+def test_fwl_pairwise_positivity_poisson_pi_and_crossfit_seed_none() -> None:
+    """GOTCHA 3 & 4 regressions: n_h=1<N_h raises ValueError, Poisson constant-pi guard, seed=None."""
+    rng = np.random.default_rng(1203)
+    pop_n = 60
+    fe = np.repeat(np.arange(6), 10)
+    x_true = rng.normal(size=pop_n)
+    x_hat = x_true + rng.normal(0.0, 0.3, size=pop_n)
+    y_true = 1.5 * x_true + rng.normal(0.0, 0.5, size=pop_n)
+    y_hat = y_true + rng.normal(0.0, 0.2, size=pop_n)
+
+    # Stratum 0 has n_h = 1 < N_h = 10 -> violates pairwise positivity when X has error
+    idx_bad = np.concatenate([[0]] + [np.arange(g * 10, g * 10 + 3) for g in range(1, 6)])
+    with pytest.raises(ValueError, match="pairwise positivity"):
+        dsl_ols_regression(
+            x_hat,
+            y_hat,
+            y_true[idx_bad],
+            idx_bad,
+            X_gold_sampled=x_true[idx_bad],
+            strata_all=fe,
+            fe_groups=fe,
+        )
+
+    # Constant-pi Poisson sampling with realized n / N != pi_0 must NOT be treated as SRSWOR
+    pi_pois = np.full(pop_n, 0.25)
+    idx_pois = np.arange(0, 20)  # n / N = 1/3 != 0.25
+    r_pois = dsl_ols_regression(x_true, y_hat, y_true[idx_pois], idx_pois, pi_all=pi_pois, fpc=True)
+    r_srs = dsl_ols_regression(x_true, y_hat, y_true[idx_pois], idx_pois, pi_all=None, fpc=True)
+    assert not np.allclose(r_pois.se_finite_pop, r_srs.se_finite_pop)
+
+    # GOTCHA 4: seed=None works cleanly in stratified_difference_estimate with power_tune=True
+    strata = np.repeat([0, 1], pop_n // 2)
+    s_idx = np.sort(np.concatenate([rng.choice(30, 12, replace=False), 30 + rng.choice(30, 12, replace=False)]))
+    res_none = stratified_difference_estimate(
+        y_hat, strata, y_true[s_idx], s_idx, power_tune=True, crossfit=True, seed=None
+    )
+    assert math.isfinite(res_none.estimate) and res_none.se > 0.0 and res_none.crossfit is True
+
+
+def test_dsl_ols_lambda_weight_power_tuning() -> None:
+    rng = np.random.default_rng(1204)
+    pop_n = 200
+    fe = np.repeat(np.arange(10), 20)
+    x_true = rng.normal(0.0, 1.0, size=(pop_n, 2))
+    x_hat = x_true + rng.normal(0.0, 0.25, size=(pop_n, 2))
+    y_true = 1.0 + 2.0 * x_true[:, 0] - 1.0 * x_true[:, 1] + 0.5 * fe + rng.normal(0.0, 0.8, size=pop_n)
+    y_hat = y_true + rng.normal(0.0, 0.3, size=pop_n)
+    idx = np.sort(rng.choice(pop_n, size=60, replace=False))
+
+    # Non-FE: lambda_weight=0.0 matches gold-only OLS identically; lambda_weight=1.0 matches default
+    r_def = dsl_ols_regression(x_hat, y_hat, y_true[idx], idx, X_gold_sampled=x_true[idx])
+    r_one = dsl_ols_regression(x_hat, y_hat, y_true[idx], idx, X_gold_sampled=x_true[idx], lambda_weight=1.0)
+    r_zero = dsl_ols_regression(x_hat, y_hat, y_true[idx], idx, X_gold_sampled=x_true[idx], lambda_weight=0.0)
+    r_half = dsl_ols_regression(x_hat, y_hat, y_true[idx], idx, X_gold_sampled=x_true[idx], lambda_weight=0.5)
+    assert np.allclose(r_def.coef, r_one.coef, atol=1e-13)
+    assert np.allclose(r_zero.coef, r_zero.gold_only_coef, atol=1e-12)
+    assert r_zero.lambda_weight == 0.0 and r_half.lambda_weight == 0.5
+    assert r_half.to_dict()["lambda_weight"] == 0.5
+    assert np.all(np.isfinite(r_half.se))
+
+    # FWL FE: lambda_weight=0.0 matches gold-only FE OLS identically
+    rf_zero = dsl_ols_regression(
+        x_hat, y_hat, y_true[idx], idx, X_gold_sampled=x_true[idx], fe_groups=fe, lambda_weight=0.0
+    )
+    assert np.allclose(rf_zero.coef, rf_zero.gold_only_coef, atol=1e-12)
+    assert rf_zero.lambda_weight == 0.0
+
+    with pytest.raises(ValueError, match="lambda_weight"):
+        dsl_ols_regression(x_hat, y_hat, y_true[idx], idx, lambda_weight=float("nan"))
+
+
+def test_dsl_iv_2sls_unbiasedness_coverage_and_clusters() -> None:
+    rng = np.random.default_rng(1205)
+    pop_n = 800
+    z1 = rng.normal(0.0, 1.0, size=pop_n)
+    z2 = rng.normal(0.0, 1.0, size=pop_n)
+    z_over = np.column_stack([z1, z2])
+    u_endog = rng.normal(0.0, 1.2, size=pop_n)
+    x_true = 0.9 * z1 + 0.6 * z2 + 0.8 * u_endog + rng.normal(0.0, 0.5, size=pop_n)
+    y_true = 1.0 + 2.5 * x_true + u_endog + rng.normal(0.0, 1.0, size=pop_n)
+
+    # Non-classical instrument-correlated error severely biases naive 2SLS
+    x_hat = x_true + 0.15 * z1 + rng.normal(0.0, 0.15, size=pop_n)
+    y_hat = y_true - 0.25 * z1 + rng.normal(0.0, 0.25, size=pop_n)
+
+    x_full = np.column_stack([np.ones(pop_n), x_true])
+    z_full = np.column_stack([np.ones(pop_n), z_over])
+    w_full = np.linalg.inv(z_full.T @ z_full / pop_n)
+    m_zx = z_full.T @ x_full / pop_n
+    m_zy = z_full.T @ y_true / pop_n
+    beta_pop = np.linalg.solve(m_zx.T @ w_full @ m_zx, m_zx.T @ w_full @ m_zy)
+
+    n_reps = 250
+    b_dsl = np.empty(n_reps)
+    b_naive = np.empty(n_reps)
+    b_gold = np.empty(n_reps)
+    cov_hits = 0
+    last_res = None
+    for r_idx in range(n_reps):
+        s_idx = rng.choice(pop_n, size=140, replace=False)
+        res = dsl_iv_2sls(
+            x_hat,
+            y_hat,
+            z_over,
+            y_true[s_idx],
+            s_idx,
+            X_gold_sampled=x_true[s_idx],
+            fpc=True,
+            feature_names=("treat",),
+        )
+        last_res = res
+        b_dsl[r_idx] = res.coef[1]
+        b_naive[r_idx] = res.naive_plugin_coef[1]
+        b_gold[r_idx] = res.gold_only_coef[1]
+        if res.ci_t[1, 0] <= beta_pop[1] <= res.ci_t[1, 1]:
+            cov_hits += 1
+
+    assert last_res is not None
+    assert last_res.overidentified is True
+    assert last_res.n_instruments == 3
+    assert last_res.case == "both"
+    assert last_res.feature_names == ("intercept", "treat")
+    assert "n_instruments" in last_res.to_dict()
+
+    bias_naive = abs(float(np.mean(b_naive)) - float(beta_pop[1]))
+    bias_dsl = abs(float(np.mean(b_dsl)) - float(beta_pop[1]))
+    assert bias_naive > 0.35
+    assert bias_dsl < 0.04
+    assert 0.90 <= cov_hits / n_reps <= 0.99
+    assert float(np.mean((b_dsl - beta_pop[1]) ** 2)) < 0.55 * float(np.mean((b_gold - beta_pop[1]) ** 2))
+
+    # Just-identified + lambda_weight=0.0 matches gold-only 2SLS; cluster-robust SEs set df = C - 1
+    clusters = np.repeat(np.arange(40), pop_n // 40)
+    s_cl = rng.choice(pop_n, size=140, replace=False)
+    res_just = dsl_iv_2sls(
+        x_hat,
+        y_hat,
+        z1,
+        y_true[s_cl],
+        s_cl,
+        X_gold_sampled=x_true[s_cl],
+        lambda_weight=0.0,
+        clusters=clusters,
+    )
+    assert res_just.overidentified is False and res_just.n_instruments == 2
+    assert np.allclose(res_just.coef, res_just.gold_only_coef, atol=1e-12)
+    assert res_just.n_clusters >= 2 and res_just.df == res_just.n_clusters - 1
+
+    # Under-identified (L < p) raises ValueError
+    with pytest.raises(ValueError, match="Under-identified"):
+        dsl_iv_2sls(np.column_stack([x_hat, z2]), y_hat, z1, y_true[s_cl], s_cl)
+
+
+def test_gold_sample_size_reliability_and_latent_floor() -> None:
+    base = gold_sample_size(S_e_sq=0.25, N=235, target_se=0.05, S_y_sq=1.0)
+    assert base.sigma_gold_sq == 0.0
+    assert base.reliability == pytest.approx(1.0)
+    assert base.max_achievable_savings == pytest.approx(1.0)
+    assert base.latent_variance_floor == 0.0
+
+    by_var = gold_sample_size(S_e_sq=0.25, N=235, target_se=0.05, S_y_sq=1.0, sigma_gold_sq=0.2)
+    assert by_var.n_required == base.n_required
+    assert by_var.max_achievable_savings == pytest.approx(0.8)
+    assert by_var.reliability == pytest.approx(0.8)
+    assert by_var.latent_variance_floor == pytest.approx(0.2 / 235.0)
+    assert by_var.to_dict()["max_achievable_savings"] == pytest.approx(0.8)
+
+    by_rel = gold_sample_size(S_e_sq=0.25, N=235, target_se=0.05, S_y_sq=1.0, reliability=0.8)
+    assert by_rel.sigma_gold_sq == pytest.approx(0.2)
+    assert by_rel.max_achievable_savings == pytest.approx(0.8)
+    assert by_rel.latent_variance_floor == pytest.approx(0.2 / 235.0)
+
+    with pytest.raises(ValueError, match="at most one"):
+        gold_sample_size(S_e_sq=0.25, N=235, target_se=0.05, S_y_sq=1.0, sigma_gold_sq=0.1, reliability=0.9)
+
+
+def test_audit_pass1_referee_helpers() -> None:
+    # 1. max_first_exit_bound
+    assert max_first_exit_bound(64, allow_repair=False) == 64
+    assert max_first_exit_bound(64, allow_repair=True) == 85
+    assert max_first_exit_bound(1, allow_repair=True) == 1
+    assert max_first_exit_bound(4, allow_repair=True) == 5
+
+    # 2. single_call_binomial_ucl & single_call_zero_event_sample_size (Prop. 2(iii) minimax floor)
+    assert single_call_zero_event_sample_size(64, 0.10, 0.05) == 1916
+    assert single_call_zero_event_sample_size(127, 0.10, 0.05) == 3804
+    assert single_call_binomial_ucl(0, 1916, 64, 0.05) <= 0.10
+    assert single_call_binomial_ucl(0, 1915, 64, 0.05) > 0.10
+    assert single_call_binomial_ucl(10, 10, 64, 0.05) == pytest.approx(64.0)
+
+    # 3. hypergeometric_zero_event_ucl & hypergeometric_zero_event_sample_size
+    assert hypergeometric_zero_event_sample_size(235, 0.10, 0.05) == 27
+    assert hypergeometric_zero_event_ucl(27, 235, 0.05) <= 0.10
+    assert hypergeometric_zero_event_ucl(26, 235, 0.05) > 0.10
+    assert hypergeometric_zero_event_ucl(235, 235, 0.05) == 0.0
+    assert hypergeometric_zero_event_sample_size(235, 0.0, 0.05) == 235
+
+    # 4. economic_cost_boundary_ratio
+    assert economic_cost_boundary_ratio(1.0, 0.10, 2.0, 1.0) == pytest.approx(2.0)
+    r_lo = economic_cost_boundary_ratio(0.2, 0.10, 1.0, 1.0)
+    r_hi = economic_cost_boundary_ratio(0.8, 0.10, 1.0, 1.0)
+    expected_lo = (0.2 * (-math.log1p(-0.10)) / (-math.log1p(-0.02))) * 1.0
+    assert r_lo == pytest.approx(expected_lo, rel=1e-12)
+    assert r_lo > r_hi > 1.0
+
+    with pytest.raises(ValueError):
+        max_first_exit_bound(0)
+    with pytest.raises(ValueError):
+        hypergeometric_zero_event_ucl(236, 235)
+    with pytest.raises(ValueError):
+        economic_cost_boundary_ratio(0.0, 0.10, 1.0, 1.0)
