@@ -7,30 +7,36 @@ FNO merge-mask / stage-2 snapshot-role fixes using stdlib ThreadingHTTPServer.
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import math
-from pathlib import Path
 import random
 import subprocess
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
 import treepo
+from treepo.llm.json_records import TokenUsage
 from treepo.methods._fno_config import NeuralOperatorFamilyConfig
 from treepo.methods._fno_targets import _tree_node_targets
+from treepo.methods._llm_tree import (
+    extract_section,
+    is_all_sections_no_mention,
+    is_meta_refusal,
+)
 from treepo.methods.llm import (
     NO_MENTION_SENTINEL,
+    RolePromptPolicy,
     chunk_and_average_no_merge_g_artifact,
     exact_additive_merge_g_artifact,
     prompted_ctree_g_artifact,
 )
-from treepo.tree import TreeNode, TreeRecord, _infer_law_kind, build_balanced_tree_record
+from treepo.tree import TreeNode, TreeRecord, build_balanced_tree_record
 
 
 class _MockOpenAIServer:
@@ -2164,3 +2170,571 @@ def test_section_sentinel_and_dag_concurrency_parity(tmp_path: Path) -> None:
     assert build_call_audit_records(seq, trees, sufficiency_eps=5.0) == build_call_audit_records(
         par, trees, sufficiency_eps=5.0
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 Referee Regressions: M1 (DSPy rubric + RolePromptPolicy), M3 (seed
+# train tree states + context-window safety), S3 (meta-refusal regex, section
+# aliases, missing-header vs sentinel telemetry)
+# ---------------------------------------------------------------------------
+
+
+def _with_node_labels(rec: TreeRecord, default_label: float = 10.0) -> TreeRecord:
+    from dataclasses import replace
+
+    relabeled = tuple(
+        replace(n, label=float(default_label)) if n.label is None else n
+        for n in rec.nodes
+    )
+    return replace(rec, nodes=relabeled)
+
+
+def test_stage2_m1_dspy_frozen_f_rubric_and_g_role_prompt_policy(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from treepo.llm.openai_compatible import ChatCompletionResult
+    from treepo.methods.dspy import DSPyFamily, DSPyFamilyConfig
+
+    f_calls: list[dict[str, Any]] = []
+    g_calls: list[dict[str, Any]] = []
+    created_signatures: list[dict[str, Any]] = []
+
+    class _FakeSig:
+        def __init__(self, fields: Any, *, instructions: str = "") -> None:
+            self.fields = fields
+            self.instructions = instructions
+            created_signatures.append({"fields": fields, "instructions": instructions})
+
+    class _FakePredict:
+        def __init__(self, sig: Any, *, instructions: str | None = None) -> None:
+            self.signature = sig
+            self.instructions = (
+                instructions
+                if instructions is not None
+                else getattr(sig, "instructions", "")
+            )
+            self.kind = "f" if "prediction_json" in getattr(sig, "fields", {}) else "g"
+
+        def __call__(self, **kwargs: Any) -> Any:
+            if self.kind == "f":
+                f_calls.append({"instructions": self.instructions, "kwargs": dict(kwargs)})
+                return SimpleNamespace(prediction_json="25.0")
+            g_calls.append({"instructions": self.instructions, "kwargs": dict(kwargs)})
+            return SimpleNamespace(state="Compact RILE summary.")
+
+        def save(self, path: str, save_program: bool = False) -> None:
+            del save_program
+            Path(path).write_text(
+                json.dumps({"kind": self.kind, "instructions": self.instructions}),
+                encoding="utf-8",
+            )
+
+        def load(self, path: str) -> None:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+            self.instructions = str(payload["instructions"])
+
+    fake_dspy = SimpleNamespace(
+        Signature=_FakeSig,
+        InputField=lambda **kw: dict(kw),
+        OutputField=lambda **kw: dict(kw),
+        Predict=_FakePredict,
+        Module=_FakePredict,
+    )
+
+    class _CaptureCompiler:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def compile(self, *, program, metric, trainset, valset, kind, **_kwargs: Any):
+            del valset
+            self.calls.append(
+                {
+                    "kind": str(kind),
+                    "program": program,
+                    "trainset": list(trainset),
+                }
+            )
+            for row in trainset[:2]:
+                metric(row, SimpleNamespace(state="Compact RILE summary."))
+            return program
+
+    policy = RolePromptPolicy(
+        leaf_system="LEAF_POLICY_SYS: Extract directional RILE evidence from excerpt.",
+        leaf_user_template=(
+            "LEAF_POLICY_USER ({chunk_number}/{total_chunks}):\n"
+            "{sentinel_rule}{custom_instruction_block}{text}"
+        ),
+        merge_system="MERGE_POLICY_SYS: Merge two RILE analytical summaries.",
+        merge_user_template=(
+            "MERGE_POLICY_USER:\n{sentinel_merge_rules}"
+            "{custom_instruction_block}LEFT={left_summary}\nRIGHT={right_summary}"
+        ),
+        custom_instruction="Preserve economic and social balance.",
+    )
+    trees = [
+        _with_node_labels(
+            build_balanced_tree_record(
+                tree_id=f"m1_{i}",
+                doc_id=f"m1_{i}",
+                leaves=[f"Manifesto {i} chunk A", f"Manifesto {i} chunk B"],
+                root_label=25.0,
+                metadata={"split": "train" if i < 2 else "test"},
+            ),
+            default_label=25.0,
+        )
+        for i in range(3)
+    ]
+
+    compiler = _CaptureCompiler()
+    family = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            validation_fraction=0.0,
+            system_prompt="You are a political scientist coding RILE on [-100, +100].",
+            prompt_template=(
+                "Rate this summary on the RILE scale from -100 to +100.\n"
+                "Return ONLY a single number.\n\nSummary:\n{text}"
+            ),
+            min_score=-100.0,
+            max_score=100.0,
+            role_prompt_policy=policy,
+            no_mention_sentinel=NO_MENTION_SENTINEL,
+            allow_identity_g_targets=False,
+            require_g_reference_state=False,
+            audit_laws=False,
+        ),
+        compiler=compiler,
+        dspy_module=fake_dspy,
+    )
+
+    frozen_f = family.initial_frozen_f_artifact(output_dir=tmp_path / "m1")
+    f_instr = family._dspy_signature_instructions("f")
+    g_instr = family._dspy_signature_instructions("g")
+
+    assert "RILE on [-100, +100]" in f_instr
+    assert "Return ONLY a single number." in f_instr
+    assert "[-100, 100]" in f_instr
+    assert "Declared target/oracle catalog: []" not in f_instr
+    assert frozen_f["signature_contract"]["instructions_source"] == "derived_from_prompt_config"
+
+    assert "LEAF_POLICY_SYS" in g_instr
+    assert "MERGE_POLICY_SYS" in g_instr
+    assert "Preserve economic and social balance." in g_instr
+    assert NO_MENTION_SENTINEL in g_instr
+    assert "Declared target/oracle catalog: []" not in g_instr
+    assert (
+        family._dspy_signature_contract("g")["instructions_source"]
+        == "derived_from_role_prompt_policy"
+    )
+
+    outcome = family.train_g(
+        g_init=None,
+        f=frozen_f,
+        traces=trees[:2],
+        output_dir=tmp_path / "m1_g",
+        iteration=1,
+    )
+    assert outcome.update_performed is True
+    assert len(compiler.calls) == 1
+    g_trainset = compiler.calls[0]["trainset"]
+    leaf_rows = [r for r in g_trainset if getattr(r, "role", "") == "leaf"]
+    merge_rows = [r for r in g_trainset if getattr(r, "role", "") == "merge"]
+    assert leaf_rows and merge_rows
+    assert all("LEAF_POLICY_SYS" in str(r.prompt) and "LEAF_POLICY_USER" in str(r.prompt) for r in leaf_rows)
+    assert all("MERGE_POLICY_SYS" in str(r.prompt) and "MERGE_POLICY_USER" in str(r.prompt) for r in merge_rows)
+    assert all(NO_MENTION_SENTINEL in str(r.prompt) for r in leaf_rows + merge_rows)
+
+    # Judge f received the derived RILE rubric during compile metric evaluation
+    assert f_calls
+    assert all("RILE on [-100, +100]" in c["instructions"] for c in f_calls)
+
+    # Evaluation inference also sends RolePromptPolicy prompts to g and rubric to f
+    g_calls.clear()
+    f_calls.clear()
+    preds = family.score_roots_with_f(f=frozen_f, g=outcome.artifact, trees=trees[2:])
+    assert preds == [25.0]
+    assert len(g_calls) == 3  # 2 leaves + 1 merge
+    assert any("LEAF_POLICY_USER" in c["kwargs"]["prompt"] for c in g_calls)
+    assert any("MERGE_POLICY_USER" in c["kwargs"]["prompt"] for c in g_calls)
+    assert all("LEAF_POLICY_SYS" in c["instructions"] for c in g_calls)
+    assert len(f_calls) == 1
+    assert "RILE on [-100, +100]" in f_calls[0]["instructions"]
+
+    # Explicit f_signature_instructions takes precedence over derived rubric
+    explicit_family = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            f_signature_instructions="EXPLICIT_TASK_F_RUBRIC",
+            system_prompt="Ignored when f_signature_instructions is set.",
+        ),
+        dspy_module=fake_dspy,
+    )
+    assert explicit_family._dspy_signature_instructions("f") == "EXPLICIT_TASK_F_RUBRIC"
+    assert (
+        explicit_family._dspy_signature_contract("f")["instructions_source"]
+        == "configured_task_owned"
+    )
+
+    # Chat-client-backed frozen f (no dspy_module / no lm_config) sends exact system_prompt + template
+    recorded_chat: list[list[dict[str, str]]] = []
+
+    class _MockChatClient:
+        def complete_chat_result(self, messages, **_kw: Any) -> ChatCompletionResult:
+            recorded_chat.append([dict(m) for m in messages])
+            return ChatCompletionResult(
+                text="-12.5",
+                usage=TokenUsage(input_tokens=10, output_tokens=3, total_tokens=13),
+                latency_ms=1.0,
+            )
+
+    chat_family = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            system_prompt="CHAT_FROZEN_RILE_SYSTEM",
+            prompt_template="CHAT_FROZEN_RILE_USER:\n{text}",
+        ),
+        chat_client=_MockChatClient(),
+        g_program=lambda *, prompt: {"state": "summary from g"},
+    )
+    chat_preds = chat_family.score_roots_with_f(f=None, g=None, trees=trees[2:])
+    assert chat_preds == [-12.5]
+    assert len(recorded_chat) == 1
+    assert recorded_chat[0][0]["content"] == "CHAT_FROZEN_RILE_SYSTEM"
+    assert "CHAT_FROZEN_RILE_USER:\nsummary from g" == recorded_chat[0][1]["content"]
+
+
+def test_stage2_m3_seed_train_tree_states_and_context_window_safety(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from treepo.methods.dspy import DSPyFamily, DSPyFamilyConfig
+
+    g_seed_prompts: list[str] = []
+
+    class _SeedStubG:
+        def __call__(self, *, prompt: str) -> Any:
+            g_seed_prompts.append(str(prompt))
+            if "[TREEPO_G_CALL=leaf]" in prompt:
+                if "NO_CONTENT_LEAF" in prompt:
+                    return SimpleNamespace(state=NO_MENTION_SENTINEL)
+                return SimpleNamespace(state="COMPACT_LEAF_STATE")
+            return SimpleNamespace(state="COMPACT_MERGE_STATE")
+
+        def save(self, path: str, save_program: bool = False) -> None:
+            del save_program
+            Path(path).write_text('{"kind": "g"}', encoding="utf-8")
+
+    class _CaptureCompiler:
+        def __init__(self) -> None:
+            self.trainsets: list[list[Any]] = []
+
+        def compile(self, *, program, metric, trainset, valset, **_kwargs: Any):
+            del metric, valset
+            self.trainsets.append(list(trainset))
+            return program
+
+    def _loader(*, path: Path, **_kw: Any) -> Any:
+        del path
+        return _SeedStubG()
+
+    # Build 2 trees with large raw leaf text (40 words each -> 160 words concatenated at root!)
+    # and empty node.state. With lm_context_window_tokens=110 (word-count proxy), raw descendant
+    # concatenation at merge nodes would overflow, whereas seeded compact summaries easily fit!
+    big_chunk_a = "RAW_LEAF_PAYLOAD_A " + " ".join(f"tokA{k}" for k in range(35))
+    big_chunk_b = "RAW_LEAF_PAYLOAD_B " + " ".join(f"tokB{k}" for k in range(35))
+    big_chunk_c = "RAW_LEAF_PAYLOAD_C " + " ".join(f"tokC{k}" for k in range(35))
+    big_chunk_d = "RAW_LEAF_PAYLOAD_D " + " ".join(f"tokD{k}" for k in range(35))
+
+    tree_full = _with_node_labels(
+        build_balanced_tree_record(
+            tree_id="seed_0",
+            doc_id="seed_0",
+            leaves=[big_chunk_a, big_chunk_b, big_chunk_c, big_chunk_d],
+            root_label=10.0,
+            metadata={"split": "train"},
+        ),
+        default_label=10.0,
+    )
+    tree_with_sentinel = _with_node_labels(
+        build_balanced_tree_record(
+            tree_id="seed_1",
+            doc_id="seed_1",
+            leaves=["NO_CONTENT_LEAF", "substantive short policy text"],
+            root_label=20.0,
+            metadata={"split": "train"},
+        ),
+        default_label=20.0,
+    )
+
+    compiler = _CaptureCompiler()
+    family = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            validation_fraction=0.0,
+            seed_train_tree_states=True,
+            lm_context_window_tokens=110,
+            no_mention_sentinel=NO_MENTION_SENTINEL,
+            allow_identity_g_targets=False,
+            require_g_reference_state=False,
+            audit_laws=False,
+        ),
+        g_program=_SeedStubG(),
+        f_program=lambda *, state: 10.0,
+        compiler=compiler,
+        program_loader=_loader,
+        token_count_fn=lambda text: len(str(text).split()),
+    )
+
+    outcome = family.train_g(
+        g_init=None,
+        f=None,
+        traces=[tree_full, tree_with_sentinel],
+        output_dir=tmp_path / "m3_seed",
+        iteration=1,
+    )
+    assert outcome.update_performed is True
+    assert outcome.artifact["seed_train_tree_states"] is True
+    assert outcome.artifact["seed_train_tree_states_executed"] is True
+    assert outcome.artifact["seeded_node_state_count"] > 0
+    assert outcome.artifact["skipped_over_budget_row_count"] == 0
+
+    g_rows = compiler.trainsets[0]
+    merge_rows = [r for r in g_rows if getattr(r, "role", "") == "merge"]
+    assert merge_rows
+    for row in merge_rows:
+        prompt_str = str(row.prompt)
+        # Merge prompts received compact seeded child summaries, NEVER raw leaf payloads
+        assert "RAW_LEAF_PAYLOAD_" not in prompt_str
+        assert ("COMPACT_LEAF_STATE" in prompt_str) or ("COMPACT_MERGE_STATE" in prompt_str)
+        assert bool(getattr(row, "used_generated_children", False)) is True
+
+    # Sentinel bypass during seeding: tree_with_sentinel had 1 sentinel leaf + 1 substantive leaf,
+    # so its merge node bypassed g_program with 0 merge calls for that pair!
+    merge_seed_calls = [p for p in g_seed_prompts if "[TREEPO_G_CALL=merge]" in p]
+    # tree_full has 3 merges (2 inner + 1 root); tree_with_sentinel has 0 merge calls (bypassed!)
+    assert len(merge_seed_calls) == 3
+
+    # Context-window overflow safety: one deliberately oversized leaf row is skipped with warning
+    huge_leaf = "HUGE_OVERFLOW " + " ".join(f"w{k}" for k in range(250))
+    tree_overflow = _with_node_labels(
+        build_balanced_tree_record(
+            tree_id="seed_ovf",
+            doc_id="seed_ovf",
+            leaves=[huge_leaf, "small valid leaf text"],
+            root_label=12.0,
+            metadata={"split": "train"},
+        ),
+        default_label=12.0,
+    )
+    compiler2 = _CaptureCompiler()
+    family2 = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            validation_fraction=0.0,
+            seed_train_tree_states=True,
+            truncation_policy="skip_overflow",
+            lm_context_window_tokens=110,
+            allow_identity_g_targets=False,
+            require_g_reference_state=False,
+            audit_laws=False,
+        ),
+        g_program=_SeedStubG(),
+        f_program=lambda *, state: 12.0,
+        compiler=compiler2,
+        program_loader=_loader,
+        token_count_fn=lambda text: len(str(text).split()),
+    )
+    with pytest.warns(RuntimeWarning, match=r"(?i)over-budget"):
+        outcome2 = family2.train_g(
+            g_init=None,
+            f=None,
+            traces=[tree_overflow],
+            output_dir=tmp_path / "m3_ovf",
+            iteration=1,
+        )
+    assert outcome2.artifact["skipped_over_budget_row_count"] >= 1
+    assert all("HUGE_OVERFLOW" not in str(r.prompt) for r in compiler2.trainsets[0])
+
+
+def test_stage2_s3_meta_refusal_regex_precision_and_recall() -> None:
+    # Genuine political prose MUST NOT trigger meta-refusal false positives
+    benign_political_prose = [
+        "Public services already provided by local municipalities will be expanded.",
+        "Healthcare benefits already provided to pensioners remain protected under our plan.",
+        "It appears there are strong views across rural and urban constituencies.",
+        "It appears there are regional differences on taxation and decentralization.",
+        "The coalition supports education programs already provided in public schools.",
+    ]
+    for sample in benign_political_prose:
+        assert not is_meta_refusal(sample), f"False positive meta-refusal on: {sample!r}"
+
+    # Real LLM refusals MUST STILL be detected
+    real_refusals = [
+        "Please provide the text of the manifesto so I can summarize it.",
+        "Please paste the actual document to proceed.",
+        "I cannot summarize without the document.",
+        "I am unable to analyze without the source manifesto.",
+        "You have already provided a summary rather than the original manifesto.",
+        "You already provided two previous AI analyses instead of the text.",
+        "It appears there is no text included in your message.",
+        "It appears you provided completed analyses instead of raw text.",
+    ]
+    for sample in real_refusals:
+        assert is_meta_refusal(sample), f"Missed real meta-refusal: {sample!r}"
+
+
+def test_stage2_s3_per_target_section_missing_header_aliases_and_sentinel_telemetry(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from treepo.methods.dspy import DSPyFamily, DSPyFamilyConfig
+
+    # 1. Alias matching in extract_section and is_all_sections_no_mention
+    headers = ("ECONOMIC", "SOCIAL", "EU", "DECENTRALIZATION")
+    aliased_summary = (
+        "ECONOMIC: Lower corporate taxes and deregulate markets.\n"
+        "DECENTRALISATION: Transfer fiscal powers to regional assemblies.\n"
+        "EUROPEAN UNION: [NO_RELEVANT_MENTION]"
+    )
+    assert "Lower corporate taxes" in extract_section(aliased_summary, "ECONOMIC", headers)
+    assert "Transfer fiscal powers" in extract_section(aliased_summary, "DECENTRALIZATION", headers)
+    assert extract_section(aliased_summary, "EU", headers) == NO_MENTION_SENTINEL
+    assert extract_section(aliased_summary, "SOCIAL", headers) == ""
+
+    all_sent_aliased = (
+        "ECONOMIC: [NO_RELEVANT_MENTION]\n"
+        "SOCIAL: [NO_RELEVANT_MENTION]\n"
+        "EUROPEAN UNION: [NO_RELEVANT_MENTION]\n"
+        "DECENTRALISATION: [NO_RELEVANT_MENTION]"
+    )
+    assert is_all_sections_no_mention(all_sent_aliased, headers, NO_MENTION_SENTINEL)
+
+    # 2. End-to-end PromptedLLMFamily: distinguish section_header_missing vs section_no_mention
+    #    and verify leaf_sentinel_count + root_sentinel_bypass_count in telemetry
+    dims = ("economic", "social", "eu", "decentralization")
+    section_map = dict(zip(dims, headers))
+
+    def responder(payload: dict[str, Any], _idx: int):
+        msgs = payload.get("messages") or []
+        user_txt = str(msgs[-1].get("content", ""))
+        if "SCORE_DIM:" in user_txt:
+            if "Transfer fiscal powers" in user_txt:
+                return _ok_completion("16.0", prompt_tokens=8, completion_tokens=2)
+            return _ok_completion("12.0", prompt_tokens=8, completion_tokens=2)
+        if "SUBSTANTIVE_ALIASED_LEAF" in user_txt:
+            return _ok_completion(aliased_summary, prompt_tokens=20, completion_tokens=18)
+        return _ok_completion(NO_MENTION_SENTINEL, prompt_tokens=12, completion_tokens=4)
+
+    doc_partial = build_balanced_tree_record(
+        tree_id="s3_doc0",
+        doc_id="s3_doc0",
+        leaves=["EMPTY_TOPIC_LEAF", "SUBSTANTIVE_ALIASED_LEAF"],
+        metadata={
+            "split": "test",
+            "target_vector": {
+                "economic": 12.0,
+                "social": 10.0,
+                "eu": None,
+                "decentralization": 16.0,
+            },
+        },
+    )
+    doc_all_sentinel = build_balanced_tree_record(
+        tree_id="s3_doc1",
+        doc_id="s3_doc1",
+        leaves=["EMPTY_TOPIC_LEAF_A", "EMPTY_TOPIC_LEAF_B"],
+        metadata={
+            "split": "test",
+            "target_vector": {
+                "economic": None,
+                "social": None,
+                "eu": None,
+                "decentralization": None,
+            },
+        },
+    )
+
+    with _MockOpenAIServer(responder) as srv:
+        res = treepo.fit(
+            {
+                "family": "llm",
+                "g_mode": "fixed",
+                "oracle_targets": [{"target_name": d, "oracle_id": f"benoit:{d}"} for d in dims],
+                "train_data": [doc_partial],
+                "eval_data": [doc_partial, doc_all_sentinel],
+                "initial_artifacts": {
+                    "g": prompted_ctree_g_artifact(no_mention_sentinel=NO_MENTION_SENTINEL)
+                },
+                "backend_config": {
+                    "api_base": srv.base_url,
+                    "model": "mock-model",
+                    "f_readout_mode": "per_target_section",
+                    "section_headers": headers,
+                    "section_target_map": section_map,
+                    "no_mention_sentinel": NO_MENTION_SENTINEL,
+                    "root_target_partial": True,
+                    "prompt_template": "SCORE_DIM:\n{text}",
+                    "audit_laws": False,
+                    "output_dir": str(tmp_path / "s3_per_target"),
+                },
+                "axis": {"max_iterations": 0, "leaf_count": 2},
+            }
+        )
+
+    assert res.status == "success"
+    assert res.scores[0] == {
+        "economic": 12.0,
+        "social": None,
+        "eu": None,
+        "decentralization": 16.0,
+    }
+    assert res.scores[1] is None
+
+    results_json = json.loads(Path(res.artifacts["results_json"]).read_text(encoding="utf-8"))
+    telem = res.artifacts["llm_telemetry"]
+    assert telem == results_json["cost"]["marginal_inference"]["llm_telemetry"]
+    assert telem["leaf_sentinel_count"] == 3  # 1 on doc0 + 2 on doc1
+    assert telem["root_sentinel_bypass_count"] == 1  # doc1 only
+    assert telem["section_no_mention_count"] == 5  # eu on doc0 + all 4 on doc1
+    assert telem["section_header_missing_count"] == 1  # social on doc0 (NOT section_no_mention!)
+
+    trace_rows = _read_jsonl(res.artifacts["tree_traces"][0])
+    doc0_readouts = {r["target"]: r for r in trace_rows[0]["readout_calls"]}
+    assert doc0_readouts["social"]["bypass"] == "section_header_missing"
+    assert doc0_readouts["eu"]["bypass"] == "section_no_mention"
+    assert "bypass" not in doc0_readouts["decentralization"]
+    assert "bypass" not in doc0_readouts["economic"]
+
+    # 3. Verify DSPyFamily per_target_section also parses prediction_json & logs section_header_missing
+    dspy_family = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            target_names=dims,
+            target_oracle_ids=tuple(f"benoit:{d}" for d in dims),
+            f_readout_mode="per_target_section",
+            section_headers=headers,
+            section_target_map=section_map,
+            no_mention_sentinel=NO_MENTION_SENTINEL,
+            root_target_partial=True,
+            per_target_prompt_templates={"decentralization": "DECENT_RUBRIC: {text}"},
+        ),
+        f_program=lambda *, state: SimpleNamespace(
+            prediction_json="17.5" if "DECENT_RUBRIC" in state else "11.0"
+        ),
+        g_program=lambda *, prompt: SimpleNamespace(
+            state=aliased_summary if "SUBSTANTIVE_ALIASED_LEAF" in prompt else NO_MENTION_SENTINEL
+        ),
+    )
+    dspy_preds = dspy_family.score_roots_with_f(f=None, g=None, trees=[doc_partial])
+    assert dspy_preds == [
+        {
+            "economic": 11.0,
+            "social": None,
+            "eu": None,
+            "decentralization": 17.5,
+        }
+    ]
+    dspy_telem = dspy_family.last_eval_telemetry()
+    assert dspy_telem["leaf_sentinel_count"] == 1
+    assert dspy_telem["section_no_mention_count"] == 1
+    assert dspy_telem["section_header_missing_count"] == 1

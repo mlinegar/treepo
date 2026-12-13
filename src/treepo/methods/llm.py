@@ -10,22 +10,20 @@ concurrent DAG execution, and real ``TokenUsage`` accounting.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, replace
 import inspect
 import json
 import math
-from pathlib import Path
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from treepo.forest import oracle_vector_l1
 from treepo.llm.json_records import TokenUsage
 from treepo.llm.openai_compatible import (
     ChatCompletionResult,
     ChatMessage,
-    OpenAICompatibleChatClient,
     render_chat_payload,
 )
 from treepo.local_law import LawKind, LocalLawAuditRow
@@ -50,6 +48,7 @@ from treepo.methods._llm_tree import (
     execute_llm_trees,
     extract_section,
     fixed_llm_operator_name,
+    has_any_section_header,
     invoke_chat_with_refusal_guard,
     is_no_mention,
     normalize_truncation_policy,
@@ -394,7 +393,7 @@ class PromptedLLMFamily:
 
         if self._uses_tree_execution_engine(g):
             traces = self._execute_eval_trees(tree_list, f=f, g=g)
-            self._record_eval_traces(traces, tree_list)
+            self._record_eval_traces(traces, tree_list, g=g)
             return [trace.prediction for trace in traces]
 
         # Minimal legacy path (no chat client, no fixed operator, no overflow/concurrency config)
@@ -412,12 +411,22 @@ class PromptedLLMFamily:
         self,
         traces: Sequence[TreeExecutionTrace],
         trees: Sequence[Any],
+        *,
+        g: Any = None,
     ) -> None:
         _, count_method = count_tokens("x", self._token_count_fn)
+        sentinel = self._resolve_sentinel(g)
+        policy = self._resolve_role_prompt_policy(g)
+        section_headers = tuple(policy.section_headers or self.config.section_headers or ())
         self._last_eval_traces = list(traces)
         self._last_eval_tree_ids = tuple(trace.tree_id for trace in traces)
         self._last_eval_call_audit_records = build_call_audit_records(traces, trees)
-        self._last_eval_telemetry = aggregate_llm_telemetry(traces, count_method=count_method)
+        self._last_eval_telemetry = aggregate_llm_telemetry(
+            traces,
+            count_method=count_method,
+            no_mention_sentinel=sentinel,
+            section_headers=section_headers,
+        )
 
     def _resolve_role_prompt_policy(self, g: Any) -> RolePromptPolicy:
         raw_policy = None
@@ -1111,28 +1120,75 @@ class PromptedLLMFamily:
         section_map = dict(policy.section_target_map or self.config.section_target_map or {})
         out: dict[str, float | None] = {}
         call_records: list[dict[str, Any]] = []
+        any_header_present = has_any_section_header(state_text, all_headers)
 
         for target_name in names:
             header = section_map.get(target_name, target_name.upper())
-            section_text = extract_section(state_text, header, all_headers)
-            if not section_text:
-                section_text = str(sentinel or state_text)
-            if sentinel and is_no_mention(section_text, sentinel) and self.config.root_target_partial:
-                out[target_name] = None
-                call_records.append(
-                    {
-                        "target": target_name,
-                        "section_header": header,
-                        "bypass": "section_no_mention",
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
-                        "total_tokens": 0,
-                        "cached_input_tokens": 0,
-                        "reasoning_tokens": 0,
-                        "latency_ms": 0.0,
-                    }
-                )
-                continue
+            extracted = extract_section(state_text, header, all_headers)
+            header_missing_fallback = False
+            if not extracted:
+                if (
+                    sentinel
+                    and is_no_mention(state_text, sentinel)
+                    and self.config.root_target_partial
+                ):
+                    out[target_name] = None
+                    call_records.append(
+                        {
+                            "target": target_name,
+                            "section_header": header,
+                            "bypass": "section_no_mention",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "latency_ms": 0.0,
+                        }
+                    )
+                    continue
+                if self.config.root_target_partial and (
+                    sentinel is not None or any_header_present
+                ):
+                    out[target_name] = None
+                    call_records.append(
+                        {
+                            "target": target_name,
+                            "section_header": header,
+                            "bypass": "section_header_missing",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "latency_ms": 0.0,
+                        }
+                    )
+                    continue
+                section_text = str(state_text)
+                header_missing_fallback = True
+            else:
+                section_text = extracted
+                if (
+                    sentinel
+                    and is_no_mention(section_text, sentinel)
+                    and self.config.root_target_partial
+                ):
+                    out[target_name] = None
+                    call_records.append(
+                        {
+                            "target": target_name,
+                            "section_header": header,
+                            "bypass": "section_no_mention",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "latency_ms": 0.0,
+                        }
+                    )
+                    continue
             if (
                 self.config.truncation_policy is not None
                 or self.config.max_context_tokens is not None
@@ -1181,19 +1237,20 @@ class PromptedLLMFamily:
                 elif self.config.target_max is not None and val > float(self.config.target_max):
                     val = None
             out[target_name] = val
-            call_records.append(
-                {
-                    "target": target_name,
-                    "section_header": header,
-                    "prompt_tokens": int(res.usage.input_tokens),
-                    "completion_tokens": int(res.usage.output_tokens),
-                    "total_tokens": int(res.usage.total_tokens or 0),
-                    "cached_input_tokens": int(res.usage.cached_input_tokens),
-                    "reasoning_tokens": int(res.usage.reasoning_tokens),
-                    "latency_ms": float(res.latency_ms),
-                    "raw_text": str(res.text or ""),
-                }
-            )
+            rec_entry: dict[str, Any] = {
+                "target": target_name,
+                "section_header": header,
+                "prompt_tokens": int(res.usage.input_tokens),
+                "completion_tokens": int(res.usage.output_tokens),
+                "total_tokens": int(res.usage.total_tokens or 0),
+                "cached_input_tokens": int(res.usage.cached_input_tokens),
+                "reasoning_tokens": int(res.usage.reasoning_tokens),
+                "latency_ms": float(res.latency_ms),
+                "raw_text": str(res.text or ""),
+            }
+            if header_missing_fallback:
+                rec_entry["section_header_missing"] = True
+            call_records.append(rec_entry)
 
         if self.config.root_target_partial:
             valid = any(v is not None for v in out.values())

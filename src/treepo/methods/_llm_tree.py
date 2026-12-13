@@ -42,12 +42,21 @@ from treepo.tree import TreeNode, TreeRecord, tree_leaves, tree_row_id
 NO_MENTION_SENTINEL = "[NO_RELEVANT_MENTION]"
 
 DEFAULT_META_REFUSAL_PATTERN = (
-    r"it appears (?:there|you)|previous ai|completed analys|already provided|"
-    r"rather than the (?:original|actual|source) (?:manifesto|text|document)|"
-    r"please (?:paste|provide|upload|share) (?:the )?(?:actual |original |source )?"
-    r"(?:text|manifesto|document)|"
-    r"recursive error|loop in the communication|critique and validation|"
-    r"not (?:yet )?(?:pasted|provided) the|two (?:separate |previous )?analyses"
+    r"\bit appears there (?:is|are) no (?:text|document|manifesto|excerpt|content)\b|"
+    r"\bit appears you (?:have )?(?:provided|pasted|sent|submitted|shared)\b|"
+    r"\bprevious ai\b|"
+    r"\bcompleted analys|"
+    r"\byou (?:have )?already provided\b|"
+    r"\brather than the (?:original|actual|source) (?:manifesto|text|document)\b|"
+    r"\bplease (?:paste|provide|upload|share) (?:the )?(?:actual |original |source )?"
+    r"(?:text|manifesto|document)\b|"
+    r"\bi (?:cannot|can't|am unable to) (?:summarize|analyze|analyse|process|score|merge) "
+    r"without (?:the )?(?:actual |original |source )?(?:text|manifesto|document|excerpt)\b|"
+    r"\brecursive error\b|"
+    r"\bloop in the communication\b|"
+    r"\bcritique and validation\b|"
+    r"\bnot (?:yet )?(?:pasted|provided) the\b|"
+    r"\btwo (?:separate |previous )?analyses\b"
 )
 META_REFUSAL_RE = re.compile(DEFAULT_META_REFUSAL_PATTERN, re.I)
 
@@ -388,13 +397,54 @@ def _section_header_group_regex(header_pattern: str) -> str:
 
 _PREAMBLE_RULE_RE = re.compile(r"[-=*_\s]+")
 
+_SECTION_HEADER_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "DECENTRALIZATION": ("DECENTRALISATION",),
+    "DECENTRALISATION": ("DECENTRALIZATION",),
+    "EU": ("EUROPEAN UNION", "EU INTEGRATION", "EUROPEAN INTEGRATION", "EUROPE"),
+    "EUROPEAN UNION": ("EU",),
+    "IMMIGRATION": ("MIGRATION",),
+    "ENVIRONMENT": ("ENVIRONMENTALISM", "CLIMATE"),
+    "ECONOMIC": ("ECONOMY", "ECONOMIC POLICY"),
+    "SOCIAL": ("SOCIAL POLICY", "SOCIAL LIBERALISM"),
+    "TAXES_SPENDING": ("TAXES AND SPENDING", "TAXES & SPENDING", "TAXES/SPENDING"),
+}
+
+
+@lru_cache(maxsize=256)
+def _section_header_variants(header: str) -> tuple[str, ...]:
+    """Return canonical spelling/alias variants for a section header (longest first)."""
+
+    base = str(header or "").strip()
+    if not base:
+        return ()
+    upper = base.upper()
+    candidates: list[str] = [base]
+    if "_" in base:
+        candidates.append(base.replace("_", " "))
+    if "IZATION" in upper:
+        candidates.append(re.sub(r"ization", "isation", base, flags=re.I))
+    if "ISATION" in upper:
+        candidates.append(re.sub(r"isation", "ization", base, flags=re.I))
+    for alias in _SECTION_HEADER_ALIASES.get(upper, ()):
+        candidates.append(alias)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in candidates:
+        cleaned = str(item).strip()
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            unique.append(cleaned)
+    return tuple(sorted(unique, key=len, reverse=True))
+
 
 @lru_cache(maxsize=256)
 def _compiled_extract_section_re(
-    target: str, ordered_headers: tuple[str, ...]
+    target_variants: tuple[str, ...], ordered_headers: tuple[str, ...]
 ) -> re.Pattern[str]:
+    target_pattern = "|".join(re.escape(h) for h in target_variants)
     other_pattern = "|".join(re.escape(h) for h in ordered_headers)
-    open_hdr = _section_header_group_regex(re.escape(target))
+    open_hdr = _section_header_group_regex(target_pattern)
     next_hdr = _section_header_group_regex(other_pattern)
     return re.compile(
         rf"(?:^|\n)[ \t]*{open_hdr}(.*?)(?=(?:\n[ \t]*{next_hdr})|\Z)",
@@ -414,7 +464,9 @@ def extract_section(text: str, header: str, all_headers: Sequence[str]) -> str:
     """Extract a named section from a multi-section summary.
 
     Supports ``Header:``, ``**Header:**``, ``**Header**:``, ``## Header``,
-    ``### Header:``, and bulleted variants without cross-section leakage.
+    ``### Header:``, bulleted variants, and common spelling/alias variants
+    (e.g., ``DECENTRALISATION`` for ``DECENTRALIZATION`` and
+    ``EUROPEAN UNION`` for ``EU``) without cross-section leakage.
     """
 
     body = str(text or "")
@@ -424,13 +476,45 @@ def extract_section(text: str, header: str, all_headers: Sequence[str]) -> str:
     target = str(header).strip()
     if target not in headers:
         headers.append(target)
+    target_variants = _section_header_variants(target)
+    expanded: list[str] = []
+    seen_lower: set[str] = set()
+    for h in headers:
+        for variant in _section_header_variants(h):
+            key = variant.lower()
+            if key not in seen_lower:
+                seen_lower.add(key)
+                expanded.append(variant)
     # Longest headers first so prefix headers cannot steal longer matches.
-    ordered_headers = tuple(sorted(dict.fromkeys(headers), key=len, reverse=True))
-    pattern = _compiled_extract_section_re(target, ordered_headers)
+    ordered_headers = tuple(sorted(expanded, key=len, reverse=True))
+    pattern = _compiled_extract_section_re(target_variants, ordered_headers)
     match = pattern.search(body)
     if match is None:
         return ""
     return match.group(1).strip()
+
+
+def has_any_section_header(text: str, all_headers: Sequence[str]) -> bool:
+    """Return True when ``text`` contains at least one declared section header (or alias)."""
+
+    body = str(text or "")
+    if not body.strip():
+        return False
+    headers = [str(h).strip() for h in all_headers if str(h).strip()]
+    if not headers:
+        return False
+    expanded: list[str] = []
+    seen_lower: set[str] = set()
+    for h in headers:
+        for variant in _section_header_variants(h):
+            key = variant.lower()
+            if key not in seen_lower:
+                seen_lower.add(key)
+                expanded.append(variant)
+    if not expanded:
+        return False
+    ordered_headers = tuple(sorted(expanded, key=len, reverse=True))
+    return _compiled_any_section_re(ordered_headers).search(body) is not None
 
 
 def is_all_sections_no_mention(
@@ -446,7 +530,15 @@ def is_all_sections_no_mention(
     if not headers:
         return False
     body = str(text or "")
-    ordered_headers = tuple(sorted(dict.fromkeys(headers), key=len, reverse=True))
+    expanded: list[str] = []
+    seen_lower: set[str] = set()
+    for h in headers:
+        for variant in _section_header_variants(h):
+            key = variant.lower()
+            if key not in seen_lower:
+                seen_lower.add(key)
+                expanded.append(variant)
+    ordered_headers = tuple(sorted(expanded, key=len, reverse=True))
     any_hdr_pat = _compiled_any_section_re(ordered_headers)
     matches = list(any_hdr_pat.finditer(body))
     if not matches:
@@ -975,8 +1067,13 @@ def aggregate_llm_telemetry(
     traces: Sequence[TreeExecutionTrace],
     *,
     count_method: str = "char_div_3_6_estimate",
+    no_mention_sentinel: str | None = None,
+    section_headers: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Aggregate token, refusal, overflow, abstention, and summary-length telemetry."""
+    """Aggregate token, refusal, overflow, sentinel, abstention, and summary-length telemetry."""
+
+    eff_sentinel = str(no_mention_sentinel or NO_MENTION_SENTINEL).strip() or NO_MENTION_SENTINEL
+    eff_headers = tuple(str(h).strip() for h in (section_headers or ()) if str(h).strip())
 
     total_calls = 0
     leaf_calls = 0
@@ -984,6 +1081,10 @@ def aggregate_llm_telemetry(
     recompression_calls = 0
     readout_calls = 0
     bypass_calls = 0
+    leaf_sentinel_count = 0
+    root_sentinel_bypass_count = 0
+    section_no_mention_count = 0
+    section_header_missing_count = 0
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
@@ -1016,6 +1117,7 @@ def aggregate_llm_telemetry(
         peak_prompt_tokens = max(peak_prompt_tokens, int(trace.doc_peak_prompt_tokens))
         meta_refusal_retries += int(trace.meta_refusal_retries)
 
+        root_node_sentinel_bypass = False
         for node in trace.nodes:
             peak_total_tokens = max(peak_total_tokens, int(node.total_tokens))
             if node.summary_token_len > 0 or node.text_summary:
@@ -1028,17 +1130,50 @@ def aggregate_llm_telemetry(
                 total_calls += 1
             if node.call_kind in {"leaf", "flat_summary", "leaf_readout"}:
                 leaf_calls += 1
+                is_leaf_sent = (
+                    node.bypass == "empty_leaf_sentinel"
+                    or is_no_mention(node.text_summary, eff_sentinel)
+                    or (
+                        bool(eff_headers)
+                        and is_all_sections_no_mention(node.text_summary, eff_headers, eff_sentinel)
+                    )
+                )
+                if is_leaf_sent:
+                    leaf_sentinel_count += 1
             elif node.call_kind == "merge":
                 merge_calls += 1
             elif node.call_kind == "recompress" and not node.bypass:
                 recompression_calls += 1
+            if node.is_root and node.bypass in {
+                "both_no_mention",
+                "empty_leaf_sentinel",
+                "sentinel_recompress_bypass",
+            }:
+                root_node_sentinel_bypass = True
 
+        doc_readout_bypasses: list[str | None] = []
         for rc in trace.readout_calls:
             readout_calls += 1
-            if not rc.get("bypass"):
+            rc_bypass = rc.get("bypass")
+            doc_readout_bypasses.append(str(rc_bypass) if rc_bypass else None)
+            if rc_bypass == "section_no_mention":
+                section_no_mention_count += 1
+            elif rc_bypass == "section_header_missing" or rc.get("section_header_missing"):
+                section_header_missing_count += 1
+            if not rc_bypass:
                 total_calls += 1
             peak_total_tokens = max(peak_total_tokens, int(rc.get("total_tokens") or 0))
             peak_prompt_tokens = max(peak_prompt_tokens, int(rc.get("prompt_tokens") or 0))
+
+        if (
+            root_node_sentinel_bypass
+            or "root_no_mention" in doc_readout_bypasses
+            or (
+                bool(doc_readout_bypasses)
+                and all(b == "section_no_mention" for b in doc_readout_bypasses)
+            )
+        ):
+            root_sentinel_bypass_count += 1
 
     return {
         "n_docs": len(traces),
@@ -1048,6 +1183,10 @@ def aggregate_llm_telemetry(
         "recompression_calls": int(recompression_calls),
         "readout_calls": int(readout_calls),
         "bypass_calls": int(bypass_calls),
+        "leaf_sentinel_count": int(leaf_sentinel_count),
+        "root_sentinel_bypass_count": int(root_sentinel_bypass_count),
+        "section_no_mention_count": int(section_no_mention_count),
+        "section_header_missing_count": int(section_header_missing_count),
         "resummary_ops": int(recompression_calls),
         "prompt_tokens": int(prompt_tokens),
         "completion_tokens": int(completion_tokens),
@@ -2196,6 +2335,7 @@ __all__ = [
     "execute_llm_trees",
     "extract_section",
     "fixed_llm_operator_name",
+    "has_any_section_header",
     "invoke_chat_with_refusal_guard",
     "is_all_sections_no_mention",
     "is_meta_refusal",

@@ -364,6 +364,22 @@ def g_training_records(
     raw_allowed = getattr(config, "supervised_node_units", None)
     allowed_units = None if raw_allowed is None else frozenset(str(u) for u in raw_allowed)
     require_ref = bool(getattr(config, "require_g_reference_state", False))
+    raw_policy = getattr(config, "role_prompt_policy", None)
+    policy = None
+    if raw_policy is not None:
+        from dataclasses import replace as _dc_replace
+
+        from treepo.methods._llm_tree import RolePromptPolicy
+
+        policy = RolePromptPolicy.from_value(raw_policy)
+        cfg_headers = tuple(getattr(config, "section_headers", ()) or ())
+        cfg_map = dict(getattr(config, "section_target_map", {}) or {})
+        if cfg_headers and not policy.section_headers:
+            policy = _dc_replace(policy, section_headers=cfg_headers)
+        if cfg_map and not policy.section_target_map:
+            policy = _dc_replace(policy, section_target_map=cfg_map)
+    sentinel = getattr(config, "no_mention_sentinel", None)
+    seed_states = bool(getattr(config, "seed_train_tree_states", False))
 
     rows: list[dict[str, Any]] = []
     for trace_index, trace in enumerate(traces):
@@ -400,7 +416,12 @@ def g_training_records(
                 continue
             rows.append(
                 {
-                    "prompt": trace_g_prompt(trace, metadata),
+                    "prompt": trace_g_prompt(
+                        trace,
+                        metadata,
+                        role_prompt_policy=policy,
+                        sentinel=sentinel,
+                    ),
                     "state": reference,
                     "target_json": target_json(target),
                     "role": call_role,
@@ -431,6 +452,12 @@ def g_training_records(
         depths = _topology_depths(topology)
         root_id = str(topology.root.node_id)
         generated_states = generated_by_trace.get(trace_index, {})
+        leaf_nodes = sorted(
+            (n for n in record.nodes if not topology.children(n)),
+            key=lambda n: (0 if n.position is None else int(n.position), str(n.node_id)),
+        )
+        leaf_positions = {str(n.node_id): idx for idx, n in enumerate(leaf_nodes)}
+        total_leaves = max(1, len(leaf_nodes))
         for node_index, node in enumerate(record.nodes):
             metadata = merged_metadata(record, node)
             if metadata.get("observed") is False:
@@ -466,7 +493,13 @@ def g_training_records(
                 continue
             used_generated_children = False
             if call_role == "leaf":
-                prompt = node_prompt(node, metadata) or leaf_prompt(str(node.text or ""))
+                prompt = node_prompt(node, metadata) or leaf_prompt(
+                    str(node.text or ""),
+                    role_prompt_policy=policy,
+                    sentinel=sentinel,
+                    chunk_index=leaf_positions.get(str(node.node_id), 0),
+                    total_chunks=total_leaves,
+                )
                 reference = reference_state(
                     node,
                     fallback=str(node.text or ""),
@@ -475,6 +508,12 @@ def g_training_records(
             else:
                 child_states: list[str] = []
                 for child in children:
+                    if seed_states and not has_explicit_node_reference(child):
+                        gen_child = str(generated_states.get(str(child.node_id)) or "").strip()
+                        if gen_child:
+                            child_states.append(gen_child)
+                            used_generated_children = True
+                            continue
                     ref_child = reference_state(
                         child,
                         fallback=str(child.text or ""),
@@ -504,11 +543,15 @@ def g_training_records(
                     prompt = merge_prompt(
                         sampled_child_states[0] if sampled_child_states else "",
                         (sampled_child_states[1] if len(sampled_child_states) > 1 else None),
+                        role_prompt_policy=policy,
+                        sentinel=sentinel,
                     )
                 else:
                     prompt = explicit_prompt or merge_prompt(
                         child_states[0] if child_states else "",
                         child_states[1] if len(child_states) > 1 else None,
+                        role_prompt_policy=policy,
+                        sentinel=sentinel,
                     )
                 reference = reference_state(
                     node,
@@ -966,11 +1009,21 @@ def f_trace_state(trace: Any, metadata: Mapping[str, Any]) -> str:
     return trace_text(trace).strip()
 
 
-def trace_g_prompt(trace: Any, metadata: Mapping[str, Any]) -> str:
+def trace_g_prompt(
+    trace: Any,
+    metadata: Mapping[str, Any],
+    *,
+    role_prompt_policy: Any = None,
+    sentinel: str | None = None,
+) -> str:
     prompt = getattr(trace, "prompt", None) or metadata.get("prompt")
     if prompt is not None and str(prompt).strip():
         return str(prompt).strip()
-    return leaf_prompt(trace_text(trace))
+    return leaf_prompt(
+        trace_text(trace),
+        role_prompt_policy=role_prompt_policy,
+        sentinel=sentinel,
+    )
 
 
 def node_prompt(node: TreeNode, metadata: Mapping[str, Any]) -> str:
@@ -978,7 +1031,29 @@ def node_prompt(node: TreeNode, metadata: Mapping[str, Any]) -> str:
     return str(value or "").strip()
 
 
-def leaf_prompt(text: str) -> str:
+def leaf_prompt(
+    text: str,
+    *,
+    role_prompt_policy: Any = None,
+    sentinel: str | None = None,
+    chunk_index: int = 0,
+    total_chunks: int = 1,
+) -> str:
+    if role_prompt_policy is not None:
+        from treepo.methods._llm_tree import RolePromptPolicy
+
+        policy = RolePromptPolicy.from_value(role_prompt_policy)
+        messages = policy.render_leaf_messages(
+            text,
+            chunk_index=chunk_index,
+            total_chunks=total_chunks,
+            sentinel=sentinel,
+        )
+        return (
+            "[TREEPO_G_CALL=leaf]\n"
+            f"{messages[0]['content']}\n\n"
+            f"{messages[1]['content']}"
+        )
     return (
         "[TREEPO_G_CALL=leaf]\n"
         "Apply the shared C-Tree state operator g to this leaf. Return only the state.\n"
@@ -986,7 +1061,30 @@ def leaf_prompt(text: str) -> str:
     )
 
 
-def merge_prompt(left: str, right: str | None) -> str:
+def merge_prompt(
+    left: str,
+    right: str | None,
+    *,
+    role_prompt_policy: Any = None,
+    sentinel: str | None = None,
+) -> str:
+    if role_prompt_policy is not None:
+        from treepo.methods._llm_tree import RolePromptPolicy
+
+        policy = RolePromptPolicy.from_value(role_prompt_policy)
+        if right is None:
+            messages = policy.render_recompress_messages(left, sentinel=sentinel)
+            return (
+                "[TREEPO_G_CALL=recompression]\n"
+                f"{messages[0]['content']}\n\n"
+                f"{messages[1]['content']}"
+            )
+        messages = policy.render_merge_messages(left, right, sentinel=sentinel)
+        return (
+            "[TREEPO_G_CALL=merge]\n"
+            f"{messages[0]['content']}\n\n"
+            f"{messages[1]['content']}"
+        )
     if right is None:
         return (
             "[TREEPO_G_CALL=recompression]\n"

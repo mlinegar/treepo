@@ -14,8 +14,8 @@ import math
 import threading
 import time
 import warnings
-from dataclasses import asdict
 from contextlib import nullcontext
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -26,6 +26,7 @@ from treepo.methods._dspy_records import (
     binary_topology,
     f_training_records,
     g_training_records,
+    has_explicit_node_reference,
     leaf_prompt,
     merge_prompt,
     split_examples,
@@ -33,11 +34,14 @@ from treepo.methods._dspy_records import (
 from treepo.methods._llm_tree import (
     CallExecutionOutcome,
     NodeCallTrace,
+    RolePromptPolicy,
     execute_llm_trees,
     extract_section,
+    has_any_section_header,
     is_meta_refusal,
     is_no_mention,
     tree_config_digest,
+    try_sentinel_merge_bypass,
 )
 from treepo.tree import TreeRecord
 
@@ -162,7 +166,9 @@ class DSPyOptimizerMixin:
                 "DSPy train_f requires at least one observed root target; "
                 "set optimizer='none' only for explicit inference/offline compatibility"
             )
-        self._dspy_check_training_budgets(kind="f", rows=rows)
+        rows, skipped_over_budget = self._dspy_filter_or_check_training_budgets(
+            kind="f", rows=rows
+        )
         trainset, valset, split = self._dspy_split_examples(rows)
         program = self._dspy_resolve_program(
             f_init,
@@ -222,6 +228,7 @@ class DSPyOptimizerMixin:
                 "f_state_source_validation_counts": val_source_counts,
                 "f_training_row_count_scope": "optimizer_compile_trainset_only",
                 "f_current_g_generation_executed": bool(train_source_counts["current_g_generated"]),
+                "skipped_over_budget_row_count": int(skipped_over_budget),
             }
         )
         if self._objective is not None:
@@ -266,8 +273,55 @@ class DSPyOptimizerMixin:
                             current_g_program,
                             record,
                             topology=topology,
+                            g_artifact=g_init,
                         )
         applied_scheduled_rate = scheduled_rate if current_g_program is not None else 0.0
+        seed_train_states = bool(self.dspy_config.seed_train_tree_states)
+        seed_states_executed = False
+        seeded_node_state_count = 0
+        if seed_train_states:
+            seed_g_program = current_g_program
+            if seed_g_program is None:
+                try:
+                    seed_g_program = self._dspy_resolve_program(
+                        g_init,
+                        kind="g",
+                        fallback=self._dspy_g_program,
+                        create=True,
+                    )
+                except ImportError:
+                    if self._chat_client is not None or self.predict_fn is not None:
+                        seed_g_program = self._wrap_chat_as_g_program()
+                    else:
+                        raise
+            if seed_g_program is not None:
+                allow_seed_skip = self.dspy_config.truncation_policy != "error"
+                with self._dspy_lm_context(seed_g_program):
+                    for trace_index, trace in enumerate(traces):
+                        if trace_index in generated_states_by_trace:
+                            continue
+                        record = TreeRecord.from_value(trace)
+                        if not record.nodes:
+                            continue
+                        topology = binary_topology(record)
+                        has_unseeded_child = any(
+                            not has_explicit_node_reference(child)
+                            for node in record.nodes
+                            for child in topology.children(node)
+                        )
+                        if not has_unseeded_child:
+                            continue
+                        seeded = self._dspy_tree_states(
+                            seed_g_program,
+                            record,
+                            topology=topology,
+                            g_artifact=g_init,
+                            allow_skip_overflow=allow_seed_skip,
+                        )
+                        if seeded:
+                            generated_states_by_trace[trace_index] = seeded
+                            seed_states_executed = True
+                            seeded_node_state_count += len(seeded)
         rows = self._dspy_g_examples(
             traces,
             generated_states_by_trace=generated_states_by_trace,
@@ -278,7 +332,9 @@ class DSPyOptimizerMixin:
                 "DSPy train_g requires at least one observed node target; "
                 "set optimizer='none' only for explicit inference/offline compatibility"
             )
-        self._dspy_check_training_budgets(kind="g", rows=rows)
+        rows, skipped_over_budget = self._dspy_filter_or_check_training_budgets(
+            kind="g", rows=rows
+        )
         trainset, valset, split = self._dspy_split_examples(rows)
         f_program = self._dspy_resolve_program(
             f,
@@ -290,7 +346,7 @@ class DSPyOptimizerMixin:
             if self._dspy_lm_configured() or self._dspy_module is not None:
                 f_program = self._dspy_new_program("f")
                 self._dspy_f_program = f_program
-            elif self.predict_fn is not None:
+            elif self.predict_fn is not None or self._chat_client is not None:
                 f_program = self._wrap_predict_fn_as_f_program()
         if f_program is None and self._dspy_g_metric is None:
             raise ValueError("DSPy train_g requires the current compiled f program as its judge")
@@ -342,7 +398,21 @@ class DSPyOptimizerMixin:
                 if not candidate_state.strip():
                     return 0.0
                 try:
-                    prediction = self._dspy_apply_f(f_program, candidate_state)
+                    if (
+                        self._dspy_target_names()
+                        and self.config.f_readout_mode == "per_target_section"
+                    ):
+                        prediction, _calls, status, _err = self._score_dspy_per_target_sections(
+                            f_program,
+                            candidate_state,
+                            trace=None,
+                            policy=self._resolve_role_prompt_policy(g_init),
+                            sentinel=self._resolve_sentinel(g_init),
+                        )
+                        if prediction is None or status != "ok":
+                            return 0.0
+                    else:
+                        prediction = self._dspy_apply_f(f_program, candidate_state)
                     target = self._dspy_decode_target(getattr(gold, "target_json", None))
                     distance = self._dspy_target_distance(prediction, target)
                 except (TypeError, ValueError):
@@ -436,6 +506,10 @@ class DSPyOptimizerMixin:
                 "scheduled_sampling_parent_row_count": int(scheduled_parent_count),
                 "scheduled_sampling_used_generated_children_row_count": int(scheduled_used_count),
                 "g_scheduled_sampling": scheduled_sampling,
+                "seed_train_tree_states": bool(seed_train_states),
+                "seed_train_tree_states_executed": bool(seed_states_executed),
+                "seeded_node_state_count": int(seeded_node_state_count),
+                "skipped_over_budget_row_count": int(skipped_over_budget),
                 "g_training_role_evidence_source": "dspy_compiler_mixed_examples",
                 "same_g_across_node_roles": True,
                 "reduce_g_is_derived": True,
@@ -460,18 +534,83 @@ class DSPyOptimizerMixin:
             reason="dspy_optimizer_compile_saved_nonempty_trainset",
         )
 
+    def _dspy_active_role_policy(self, g: Any = None) -> RolePromptPolicy | None:
+        raw_policy = None
+        if isinstance(g, Mapping) and g.get("role_prompt_policy") is not None:
+            raw_policy = g.get("role_prompt_policy")
+        elif self.dspy_config.role_prompt_policy is not None:
+            raw_policy = self.dspy_config.role_prompt_policy
+        if raw_policy is None:
+            return None
+        policy = RolePromptPolicy.from_value(raw_policy)
+        if self.config.section_headers and not policy.section_headers:
+            policy = replace(policy, section_headers=tuple(self.config.section_headers))
+        if self.config.section_target_map and not policy.section_target_map:
+            policy = replace(policy, section_target_map=dict(self.config.section_target_map))
+        return policy
+
     def _wrap_predict_fn_as_f_program(self) -> Any:
-        def _predict_f_state(*, state: str, tree: Any = None) -> Any:
+        def _predict_f_state(
+            *, state: str, tree: Any = None, target_name: str | None = None
+        ) -> Any:
             from treepo.methods.llm import _TextOnlyTree
 
             proxy = _TextOnlyTree(
                 state,
                 metadata=getattr(tree, "metadata", None) if tree is not None else None,
             )
-            prompt = self.render_prompt(proxy)
+            sys_prompt = str(
+                (self.config.per_target_system_prompts or {}).get(str(target_name or ""))
+                or self.config.system_prompt
+            )
+            if target_name and (self.config.per_target_prompt_templates or {}).get(target_name):
+                tmpl = str(self.config.per_target_prompt_templates[target_name])
+                prompt = tmpl.format(
+                    text=state,
+                    target_name=target_name,
+                    dimension=target_name,
+                    supervised_examples="",
+                    f_supervised_examples="",
+                    g_supervised_examples="",
+                    metadata_json=json.dumps(
+                        dict(getattr(tree, "metadata", None) or {}),
+                        sort_keys=True,
+                        default=str,
+                    ),
+                )
+            else:
+                prompt = self.render_prompt(proxy, allow_legacy_slice=False)
+            if self._chat_client is not None:
+                res = self._invoke_chat(
+                    [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=int(self.config.max_tokens),
+                )
+                return res.text
             return self._call_predict_fn(prompt=prompt, tree=proxy)
 
         return _predict_f_state
+
+    def _wrap_chat_as_g_program(self) -> Any:
+        instructions = self._dspy_signature_instructions("g")
+
+        def _predict_g_state(*, prompt: str) -> str:
+            if self._chat_client is not None:
+                res = self._invoke_chat(
+                    [
+                        {"role": "system", "content": instructions},
+                        {"role": "user", "content": str(prompt)},
+                    ],
+                    max_tokens=int(self._effective_max_completion_tokens()),
+                )
+                return str(res.text or "").strip()
+            if self.predict_fn is not None:
+                return str(self._call_predict_fn(prompt=str(prompt), tree=None) or "").strip()
+            raise RuntimeError("No chat_client or predict_fn available for zero-shot g seeding")
+
+        return _predict_g_state
 
     def _score_roots_with_dspy(
         self,
@@ -493,19 +632,22 @@ class DSPyOptimizerMixin:
             create=False,
         )
         if f_program is None:
-            if g_program is not None and self.predict_fn is not None:
+            if g_program is not None and (
+                self.predict_fn is not None or self._chat_client is not None
+            ):
                 f_program = self._wrap_predict_fn_as_f_program()
             else:
                 return None
 
         tree_list = list(trees or ())
         if not tree_list:
-            self._record_eval_traces([], [])
+            self._record_eval_traces([], [], g=g)
             return []
 
         sentinel = self._resolve_sentinel(g)
         recomp_rounds = self._resolve_recompression_rounds(g)
-        policy = self._resolve_role_prompt_policy(g)
+        active_policy = self._dspy_active_role_policy(g)
+        policy = active_policy or self._resolve_role_prompt_policy(g)
         section_headers = tuple(policy.section_headers or self.config.section_headers or ())
         refusal_pattern = self.config.meta_refusal_pattern
         enable_refusal = bool(self.config.enable_meta_refusal_guard)
@@ -625,7 +767,16 @@ class DSPyOptimizerMixin:
                 if sentinel:
                     return CallExecutionOutcome(text=str(sentinel), bypass="empty_leaf_sentinel")
                 raw_text = ""
-            return _run_g_prompt(leaf_prompt(raw_text), label=f"g program input for node {node.node_id}")
+            return _run_g_prompt(
+                leaf_prompt(
+                    raw_text,
+                    role_prompt_policy=active_policy,
+                    sentinel=sentinel,
+                    chunk_index=int(node.chunk_index),
+                    total_chunks=max(1, int(node.total_chunks)),
+                ),
+                label=f"g program input for node {node.node_id}",
+            )
 
         def merge_fn(_idx: int, node: Any, left: str, right: str, _trace: Any) -> CallExecutionOutcome:
             if g_program is None:
@@ -638,7 +789,12 @@ class DSPyOptimizerMixin:
                     error=f"missing_child_state_for_merge:{node.node_id}",
                 )
             return _run_g_prompt(
-                merge_prompt(left, right),
+                merge_prompt(
+                    left,
+                    right,
+                    role_prompt_policy=active_policy,
+                    sentinel=sentinel,
+                ),
                 label=f"g program input for node {node.node_id}",
             )
 
@@ -658,7 +814,12 @@ class DSPyOptimizerMixin:
                     error=f"empty_state_for_recompression:{node.node_id}",
                 )
             return _run_g_prompt(
-                merge_prompt(summary, None),
+                merge_prompt(
+                    summary,
+                    None,
+                    role_prompt_policy=active_policy,
+                    sentinel=sentinel,
+                ),
                 label=f"g program input for node {node.node_id}",
             )
 
@@ -685,6 +846,24 @@ class DSPyOptimizerMixin:
                     trace=trace,
                     policy=policy,
                     sentinel=sentinel,
+                )
+            if not names and sentinel and is_no_mention(effective_state, sentinel):
+                return (
+                    None,
+                    [
+                        {
+                            "target": "scalar",
+                            "bypass": "root_no_mention",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "latency_ms": 0.0,
+                        }
+                    ],
+                    "abstain",
+                    None,
                 )
             started = time.perf_counter()
             try:
@@ -742,7 +921,7 @@ class DSPyOptimizerMixin:
             trace_checkpoint_path=self.config.trace_checkpoint_path,
             config_digest=cfg_digest,
         )
-        self._record_eval_traces(traces, tree_list)
+        self._record_eval_traces(traces, tree_list, g=g)
         return [trace.prediction for trace in traces]
 
     def _score_dspy_per_target_sections(
@@ -763,40 +942,141 @@ class DSPyOptimizerMixin:
         section_map = dict(policy.section_target_map or self.config.section_target_map or {})
         out: dict[str, float | None] = {}
         call_records: list[dict[str, Any]] = []
+        any_header_present = has_any_section_header(root_state, all_headers)
+        accepts_target_name = _accepts_explicit_param(f_program, "target_name")
+        accepts_tree = _accepts_explicit_param(f_program, "tree")
         for target_name in names:
             header = section_map.get(target_name, target_name.upper())
-            section_text = extract_section(root_state, header, all_headers) or str(
-                sentinel or root_state
-            )
-            if sentinel and is_no_mention(section_text, sentinel) and self.dspy_config.root_target_partial:
-                out[target_name] = None
-                call_records.append(
-                    {"target": target_name, "section_header": header, "bypass": "section_no_mention"}
-                )
-                continue
+            extracted = extract_section(root_state, header, all_headers)
+            header_missing_fallback = False
+            if not extracted:
+                if (
+                    sentinel
+                    and is_no_mention(root_state, sentinel)
+                    and self.dspy_config.root_target_partial
+                ):
+                    out[target_name] = None
+                    call_records.append(
+                        {
+                            "target": target_name,
+                            "section_header": header,
+                            "bypass": "section_no_mention",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "latency_ms": 0.0,
+                        }
+                    )
+                    continue
+                if self.dspy_config.root_target_partial and (
+                    sentinel is not None or any_header_present
+                ):
+                    out[target_name] = None
+                    call_records.append(
+                        {
+                            "target": target_name,
+                            "section_header": header,
+                            "bypass": "section_header_missing",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "latency_ms": 0.0,
+                        }
+                    )
+                    continue
+                section_text = str(root_state)
+                header_missing_fallback = True
+            else:
+                section_text = extracted
+                if (
+                    sentinel
+                    and is_no_mention(section_text, sentinel)
+                    and self.dspy_config.root_target_partial
+                ):
+                    out[target_name] = None
+                    call_records.append(
+                        {
+                            "target": target_name,
+                            "section_header": header,
+                            "bypass": "section_no_mention",
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "latency_ms": 0.0,
+                        }
+                    )
+                    continue
+            call_kwargs: dict[str, Any] = {"state": section_text}
+            if accepts_target_name:
+                call_kwargs["target_name"] = target_name
+            else:
+                per_sys = str(
+                    (self.config.per_target_system_prompts or {}).get(target_name) or ""
+                ).strip()
+                per_tmpl = str(
+                    (self.config.per_target_prompt_templates or {}).get(target_name) or ""
+                ).strip()
+                if per_sys or per_tmpl:
+                    rendered = (
+                        per_tmpl.format(
+                            text=section_text,
+                            target_name=target_name,
+                            dimension=target_name,
+                            supervised_examples="",
+                            f_supervised_examples="",
+                            g_supervised_examples="",
+                            metadata_json=json.dumps(
+                                dict(getattr(trace, "metadata", None) or {}),
+                                sort_keys=True,
+                                default=str,
+                            ),
+                        )
+                        if per_tmpl
+                        else section_text
+                    )
+                    call_kwargs["state"] = f"{per_sys}\n\n{rendered}" if per_sys else rendered
+                elif len(names) > 1:
+                    call_kwargs["state"] = f"Target dimension: {target_name}\n\n{section_text}"
+            if accepts_tree:
+                call_kwargs["tree"] = trace
             started = time.perf_counter()
             raw, sec_usage = self._dspy_invoke_with_usage(
                 f_program,
-                lambda s=section_text, t=target_name: _invoke_program(
-                    f_program, state=s, target_name=t
-                ),
+                lambda kw=call_kwargs: _invoke_program(f_program, **kw),
             )
-            val = self._parse_scalar_prediction(raw)
+            raw_scalar = (
+                raw["prediction_json"]
+                if isinstance(raw, Mapping) and "prediction_json" in raw
+                else getattr(raw, "prediction_json", raw)
+            )
+            val = self._parse_scalar_prediction(raw_scalar)
             if val is None and isinstance(raw, Mapping) and target_name in raw:
                 val = self._vector_number(raw[target_name])
+            if val is not None:
+                if self.config.target_min is not None and val < float(self.config.target_min):
+                    val = None
+                elif self.config.target_max is not None and val > float(self.config.target_max):
+                    val = None
             out[target_name] = val
-            call_records.append(
-                {
-                    "target": target_name,
-                    "section_header": header,
-                    "prompt_tokens": int(sec_usage.input_tokens),
-                    "completion_tokens": int(sec_usage.output_tokens),
-                    "total_tokens": int(sec_usage.total_tokens or 0),
-                    "cached_input_tokens": int(sec_usage.cached_input_tokens),
-                    "reasoning_tokens": int(sec_usage.reasoning_tokens),
-                    "latency_ms": (time.perf_counter() - started) * 1000.0,
-                }
-            )
+            rec_entry: dict[str, Any] = {
+                "target": target_name,
+                "section_header": header,
+                "prompt_tokens": int(sec_usage.input_tokens),
+                "completion_tokens": int(sec_usage.output_tokens),
+                "total_tokens": int(sec_usage.total_tokens or 0),
+                "cached_input_tokens": int(sec_usage.cached_input_tokens),
+                "reasoning_tokens": int(sec_usage.reasoning_tokens),
+                "latency_ms": (time.perf_counter() - started) * 1000.0,
+            }
+            if header_missing_fallback:
+                rec_entry["section_header_missing"] = True
+            call_records.append(rec_entry)
         if self.dspy_config.root_target_partial:
             valid = any(v is not None for v in out.values())
             return (out if valid else None), call_records, ("ok" if valid else "abstain"), None
@@ -854,14 +1134,34 @@ class DSPyOptimizerMixin:
     def _dspy_budget_enabled(self) -> bool:
         return self.dspy_config.lm_context_window_tokens is not None
 
+    def _dspy_effective_completion_budget(self) -> int:
+        if self.dspy_config.max_completion_tokens is not None:
+            return int(self.dspy_config.max_completion_tokens)
+        lm_max = (self.dspy_config.lm_config or {}).get("max_tokens")
+        if lm_max is not None:
+            return max(0, int(lm_max))
+        return 0
+
+    def _dspy_effective_overhead_budget(self) -> int:
+        if self.dspy_config.prompt_template_overhead_tokens is not None:
+            return int(self.dspy_config.prompt_template_overhead_tokens)
+        return 0
+
     def _dspy_available_input_tokens(self) -> int:
         if not self._dspy_budget_enabled():
             raise RuntimeError("DSPy no-truncation budget is not configured")
-        return (
-            int(self.dspy_config.lm_context_window_tokens)
-            - int(self.dspy_config.max_completion_tokens)
-            - int(self.dspy_config.prompt_template_overhead_tokens)
-        )
+        context = int(self.dspy_config.lm_context_window_tokens)
+        completion = self._dspy_effective_completion_budget()
+        overhead = self._dspy_effective_overhead_budget()
+        available = context - completion - overhead
+        if available <= 0:
+            raise RuntimeError(
+                "DSPy available input budget is non-positive: "
+                f"lm_context_window_tokens={context} - "
+                f"completion_budget={completion} - "
+                f"prompt_template_overhead_tokens={overhead} = {available}"
+            )
+        return available
 
     def _dspy_count_tokens(self, text: Any) -> int:
         rendered = str(text or "")
@@ -900,11 +1200,25 @@ class DSPyOptimizerMixin:
                 f"input/demo-output tokens={total}, available input "
                 f"budget={available} (lm_context_window_tokens="
                 f"{self.dspy_config.lm_context_window_tokens} - "
-                f"max_completion_tokens={self.dspy_config.max_completion_tokens} - "
+                f"max_completion_tokens={self._dspy_effective_completion_budget()} - "
                 "prompt_template_overhead_tokens="
-                f"{self.dspy_config.prompt_template_overhead_tokens}); "
+                f"{self._dspy_effective_overhead_budget()}); "
                 f"field_counts={counts}"
             )
+
+    def _dspy_row_budget_fields(self, *, kind: str, row: Any) -> dict[str, Any]:
+        values = row.toDict() if callable(getattr(row, "toDict", None)) else dict(row)
+        if kind == "f":
+            return {
+                "state": values.get("state", ""),
+                "prediction_json_demo_output": values.get("prediction_json", ""),
+            }
+        if kind == "g":
+            return {
+                "prompt": values.get("prompt", ""),
+                "state_demo_output": values.get("state", ""),
+            }
+        raise ValueError(f"unknown DSPy budget kind: {kind!r}")
 
     def _dspy_check_training_budgets(
         self,
@@ -915,36 +1229,75 @@ class DSPyOptimizerMixin:
         if not self._dspy_budget_enabled():
             return
         for index, row in enumerate(rows):
-            values = row.toDict() if callable(getattr(row, "toDict", None)) else dict(row)
-            if kind == "f":
-                fields = {
-                    "state": values.get("state", ""),
-                    "prediction_json_demo_output": values.get("prediction_json", ""),
-                }
-            elif kind == "g":
-                fields = {
-                    "prompt": values.get("prompt", ""),
-                    "state_demo_output": values.get("state", ""),
-                }
-            else:
-                raise ValueError(f"unknown DSPy budget kind: {kind!r}")
+            fields = self._dspy_row_budget_fields(kind=kind, row=row)
             self._dspy_assert_input_budget(
                 label=f"{kind} training record {index}",
                 fields=fields,
             )
+
+    def _dspy_filter_or_check_training_budgets(
+        self,
+        *,
+        kind: str,
+        rows: Sequence[Any],
+    ) -> tuple[list[Any], int]:
+        if not self._dspy_budget_enabled():
+            return list(rows), 0
+        skip_overflow = self.dspy_config.truncation_policy == "skip_overflow" or (
+            bool(self.dspy_config.seed_train_tree_states)
+            and self.dspy_config.truncation_policy != "error"
+        )
+        if not skip_overflow:
+            self._dspy_check_training_budgets(kind=kind, rows=rows)
+            return list(rows), 0
+        available = self._dspy_available_input_tokens()
+        kept: list[Any] = []
+        skipped = 0
+        for row in rows:
+            fields = self._dspy_row_budget_fields(kind=kind, row=row)
+            total = sum(self._dspy_count_tokens(value) for value in fields.values())
+            if total > available:
+                skipped += 1
+            else:
+                kept.append(row)
+        if skipped > 0:
+            warnings.warn(
+                f"DSPy train_{kind} skipped {skipped} over-budget training row(s) "
+                f"exceeding available input budget of {available} tokens "
+                f"(lm_context_window_tokens={self.dspy_config.lm_context_window_tokens}).",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        if not kept:
+            raise ValueError(
+                f"DSPy train_{kind} skipped all {skipped} training row(s) because "
+                f"every row exceeded available input budget of {available} tokens"
+            )
+        return kept, skipped
 
     def _dspy_budget_artifact(self) -> Mapping[str, Any]:
         if not self._dspy_budget_enabled():
             return {"enabled": False}
         return {
             "enabled": True,
-            "leaf_size_tokens": int(self.dspy_config.leaf_size_tokens),
+            "leaf_size_tokens": (
+                None
+                if self.dspy_config.leaf_size_tokens is None
+                else int(self.dspy_config.leaf_size_tokens)
+            ),
             "lm_context_window_tokens": int(self.dspy_config.lm_context_window_tokens),
-            "max_completion_tokens": int(self.dspy_config.max_completion_tokens),
-            "prompt_template_overhead_tokens": int(
-                self.dspy_config.prompt_template_overhead_tokens
+            "max_completion_tokens": (
+                None
+                if self.dspy_config.max_completion_tokens is None
+                else int(self.dspy_config.max_completion_tokens)
+            ),
+            "prompt_template_overhead_tokens": (
+                None
+                if self.dspy_config.prompt_template_overhead_tokens is None
+                else int(self.dspy_config.prompt_template_overhead_tokens)
             ),
             "available_input_tokens": self._dspy_available_input_tokens(),
+            "truncation_policy": self.dspy_config.truncation_policy,
             "coverage": "per_training_record_and_direct_program_input",
             "compiled_demo_stack_verified": False,
             "absolute_prompt_fit_guarantee": False,
@@ -1025,9 +1378,63 @@ class DSPyOptimizerMixin:
         return prediction
 
     def _dspy_tree_states(
-        self, g_program: Any, record: TreeRecord, *, topology: BinaryTopology
+        self,
+        g_program: Any,
+        record: TreeRecord,
+        *,
+        topology: BinaryTopology,
+        g_artifact: Any = None,
+        allow_skip_overflow: bool = False,
     ) -> dict[str, str]:
         cache: dict[str, str] = {}
+        active_policy = self._dspy_active_role_policy(g_artifact)
+        policy = active_policy or self._resolve_role_prompt_policy(g_artifact)
+        sentinel = self._resolve_sentinel(g_artifact)
+        section_headers = tuple(policy.section_headers or self.config.section_headers or ())
+        refusal_pattern = self.config.meta_refusal_pattern
+        enable_refusal = bool(self.config.enable_meta_refusal_guard)
+        max_refusal_retries = max(0, int(self.config.max_refusal_retries))
+        leaf_nodes = sorted(
+            (n for n in record.nodes if not topology.children(n)),
+            key=lambda n: (0 if n.position is None else int(n.position), str(n.node_id)),
+        )
+        leaf_positions = {str(n.node_id): idx for idx, n in enumerate(leaf_nodes)}
+        total_leaves = max(1, len(leaf_nodes))
+
+        def _invoke_g(prompt: str, *, label: str) -> str:
+            if self._dspy_budget_enabled():
+                if allow_skip_overflow:
+                    tok = self._dspy_count_tokens(prompt)
+                    avail = self._dspy_available_input_tokens()
+                    if tok > avail:
+                        warnings.warn(
+                            f"DSPy seeding skipped over-budget node ({label}): "
+                            f"prompt tokens={tok} > available={avail}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        return ""
+                else:
+                    self._dspy_assert_input_budget(label=label, fields={"prompt": prompt})
+            current_prompt = prompt
+            last_state = ""
+            for attempt in range(max_refusal_retries + 1):
+                with self._dspy_lm_context(g_program):
+                    state = _prediction_state(_invoke_program(g_program, prompt=current_prompt))
+                last_state = state
+                if not state:
+                    return ""
+                if not (enable_refusal and is_meta_refusal(state, refusal_pattern)):
+                    return state
+                if attempt < max_refusal_retries:
+                    self._on_refusal_retry(1)
+                    current_prompt = f"{prompt}\n\n{policy.refusal_correction_prompt}"
+                    if self._dspy_budget_enabled() and not allow_skip_overflow:
+                        self._dspy_assert_input_budget(
+                            label=f"{label} (refusal correction)",
+                            fields={"prompt": current_prompt},
+                        )
+            return last_state
 
         def reduce_node(node: Any) -> str:
             node_id = str(node.node_id)
@@ -1035,31 +1442,67 @@ class DSPyOptimizerMixin:
                 return cache[node_id]
             children = topology.children(node)
             if not children:
-                prompt = leaf_prompt(str(node.text or ""))
+                raw_text = str(node.text or "")
+                is_singleton_root = len(record.nodes) == 1
+                if not raw_text.strip() and not is_singleton_root and sentinel:
+                    cache[node_id] = str(sentinel)
+                    return cache[node_id]
+                prompt = leaf_prompt(
+                    raw_text,
+                    role_prompt_policy=active_policy,
+                    sentinel=sentinel,
+                    chunk_index=leaf_positions.get(node_id, 0),
+                    total_chunks=total_leaves,
+                )
+                state = _invoke_g(prompt, label=f"g program input for node {node_id}")
             else:
                 child_states = [reduce_node(child) for child in children]
+                if any(not s for s in child_states):
+                    if allow_skip_overflow:
+                        cache[node_id] = ""
+                        return ""
+                    raise ValueError(
+                        f"DSPy g returned an empty child state for node {node_id!r}"
+                    )
+                if len(child_states) == 2 and sentinel:
+                    bypassed = try_sentinel_merge_bypass(
+                        child_states[0],
+                        child_states[1],
+                        sentinel=sentinel,
+                        section_headers=section_headers,
+                    )
+                    if bypassed is not None:
+                        cache[node_id] = bypassed[0]
+                        return bypassed[0]
                 prompt = merge_prompt(
-                    child_states[0], child_states[1] if len(child_states) > 1 else None
+                    child_states[0],
+                    child_states[1] if len(child_states) > 1 else None,
+                    role_prompt_policy=active_policy,
+                    sentinel=sentinel,
                 )
-            self._dspy_assert_input_budget(
-                label=f"g program input for node {node_id}",
-                fields={"prompt": prompt},
-            )
-            with self._dspy_lm_context(g_program):
-                state = _prediction_state(_invoke_program(g_program, prompt=prompt))
+                state = _invoke_g(prompt, label=f"g program input for node {node_id}")
             if not state:
+                if allow_skip_overflow:
+                    cache[node_id] = ""
+                    return ""
                 raise ValueError(f"DSPy g returned an empty state for node {node_id!r}")
             cache[node_id] = state
             return state
 
         with self._dspy_lm_context(g_program):
             reduce_node(topology.root)
-        return cache
+        return {k: v for k, v in cache.items() if v} if allow_skip_overflow else cache
 
     def _dspy_reduce_tree(self, g_program: Any, trace: Any) -> str:
         record = TreeRecord.from_value(trace)
+        active_policy = self._dspy_active_role_policy()
+        sentinel = self._resolve_sentinel(None)
         if not record.nodes:
-            prompt = leaf_prompt(_trace_text(trace))
+            prompt = leaf_prompt(
+                _trace_text(trace),
+                role_prompt_policy=active_policy,
+                sentinel=sentinel,
+            )
             self._dspy_assert_input_budget(
                 label="g program input for node-less trace",
                 fields={"prompt": prompt},
@@ -1412,16 +1855,19 @@ class DSPyOptimizerMixin:
         if kind == "f":
             specification = "state -> prediction_json"
             instructions = self._dspy_signature_instructions("f")
+            names = self._dspy_target_names()
+            if names and self.dspy_config.f_readout_mode != "per_target_section":
+                pred_desc = (
+                    "Exactly one JSON object containing every declared named "
+                    "target coordinate and no extra coordinates."
+                )
+            else:
+                pred_desc = "A single finite numeric score matching the declared task rubric."
             field_values = {
                 "state": input_field(
                     desc="One task state produced by identity g or the shared g program."
                 ),
-                "prediction_json": output_field(
-                    desc=(
-                        "Exactly one JSON object containing every declared named "
-                        "target coordinate and no extra coordinates."
-                    )
-                ),
+                "prediction_json": output_field(desc=pred_desc),
             }
         elif kind == "g":
             specification = "prompt -> state"
@@ -1455,15 +1901,118 @@ class DSPyOptimizerMixin:
         except TypeError:
             return module.Predict(specification)
 
+    def _dspy_has_custom_f_prompt_config(self) -> bool:
+        from treepo.methods.dspy import (
+            _DEFAULT_DSPY_PROMPT_TEMPLATE,
+            _DEFAULT_DSPY_SYSTEM_PROMPT,
+        )
+
+        return bool(
+            str(self.dspy_config.system_prompt) != _DEFAULT_DSPY_SYSTEM_PROMPT
+            or str(self.dspy_config.prompt_template) != _DEFAULT_DSPY_PROMPT_TEMPLATE
+            or bool(self.dspy_config.per_target_system_prompts)
+            or bool(self.dspy_config.per_target_prompt_templates)
+        )
+
+    def _dspy_derived_f_signature_instructions(self) -> str:
+        from treepo.methods.dspy import (
+            _DEFAULT_DSPY_PROMPT_TEMPLATE,
+            _DEFAULT_DSPY_SYSTEM_PROMPT,
+        )
+
+        parts: list[str] = []
+        sys_prompt = str(self.dspy_config.system_prompt or "").strip()
+        if sys_prompt and sys_prompt != _DEFAULT_DSPY_SYSTEM_PROMPT:
+            parts.append(sys_prompt)
+        tmpl = str(self.dspy_config.prompt_template or "").strip()
+        if tmpl and tmpl != _DEFAULT_DSPY_PROMPT_TEMPLATE:
+            rubric = _render_template_as_rubric(tmpl)
+            if rubric:
+                parts.append(f"Task scoring instructions:\n{rubric}")
+        per_sys = dict(self.dspy_config.per_target_system_prompts or {})
+        per_tmpl = dict(self.dspy_config.per_target_prompt_templates or {})
+        if per_sys or per_tmpl:
+            target_order = list(self._dspy_target_names())
+            for key in (*per_sys.keys(), *per_tmpl.keys()):
+                if str(key) not in target_order:
+                    target_order.append(str(key))
+            per_lines: list[str] = []
+            for tname in target_order:
+                t_parts: list[str] = []
+                if per_sys.get(tname):
+                    t_parts.append(str(per_sys[tname]).strip())
+                if per_tmpl.get(tname):
+                    t_rubric = _render_template_as_rubric(str(per_tmpl[tname]))
+                    if t_rubric:
+                        t_parts.append(t_rubric)
+                if t_parts:
+                    per_lines.append(f"- {tname}: {' '.join(t_parts)}")
+            if per_lines:
+                parts.append("Per-target scoring rubrics:\n" + "\n".join(per_lines))
+
+        names = self._dspy_target_names()
+        oracle_ids = tuple(str(value) for value in self.dspy_config.target_oracle_ids)
+        lo = (
+            self.dspy_config.target_min
+            if self.dspy_config.target_min is not None
+            else self.dspy_config.min_score
+        )
+        hi = (
+            self.dspy_config.target_max
+            if self.dspy_config.target_max is not None
+            else self.dspy_config.max_score
+        )
+        range_note = (
+            f" Valid score range: [{lo:g}, {hi:g}]."
+            if (lo is not None and hi is not None)
+            else ""
+        )
+        if names and self.dspy_config.f_readout_mode != "per_target_section":
+            catalog = [
+                {"target_name": name, "oracle_id": oracle_id}
+                for name, oracle_id in zip(names, oracle_ids)
+            ]
+            rendered_catalog = json.dumps(catalog, separators=(",", ":"))
+            parts.append(
+                "Output format: emit the declared joint target vector as a strict "
+                "JSON object in `prediction_json` containing every target_name "
+                "exactly once in declared order and no extra keys."
+                f"{range_note} Declared target/oracle catalog: {rendered_catalog}."
+            )
+        else:
+            parts.append(
+                "Output format: emit only a single finite numeric score in "
+                f"`prediction_json` without extra prose.{range_note}"
+            )
+        return "\n\n".join(parts)
+
     def _dspy_signature_instructions(self, kind: str) -> str:
+        if kind not in {"f", "g"}:
+            raise ValueError(f"unknown DSPy program kind: {kind!r}")
         configured = getattr(
             self.dspy_config,
             f"{kind}_signature_instructions",
             None,
         )
-        if kind not in {"f", "g"}:
-            raise ValueError(f"unknown DSPy program kind: {kind!r}")
-        return str(configured or self._dspy_default_signature_instructions(kind))
+        if kind == "f":
+            if configured:
+                return str(configured)
+            if self._dspy_has_custom_f_prompt_config():
+                return self._dspy_derived_f_signature_instructions()
+            return self._dspy_default_signature_instructions("f")
+        active_policy = self._dspy_active_role_policy()
+        policy_block = (
+            _format_role_policy_instructions(
+                active_policy,
+                sentinel=self.dspy_config.no_mention_sentinel,
+            )
+            if active_policy is not None
+            else ""
+        )
+        base = str(configured or self._dspy_default_signature_instructions("g"))
+        if policy_block:
+            return f"{base}\n\n{policy_block}"
+        return base
 
     def _dspy_default_signature_instructions(self, kind: str) -> str:
         names = self._dspy_target_names()
@@ -1474,23 +2023,53 @@ class DSPyOptimizerMixin:
         ]
         rendered_catalog = json.dumps(catalog, separators=(",", ":"))
         if kind == "f":
+            if names and self.dspy_config.f_readout_mode != "per_target_section":
+                return (
+                    "Read one task state and emit the single declared joint target "
+                    "vector as a strict JSON object. Include every target_name exactly "
+                    "once in declared order, add no coordinates, and never return a "
+                    "scalar or positional array, including when K=1. The optimizer "
+                    "uses unnormalized sum-L1 over coordinates. Declared target/oracle "
+                    f"catalog: {rendered_catalog}."
+                )
+            lo = (
+                self.dspy_config.target_min
+                if self.dspy_config.target_min is not None
+                else self.dspy_config.min_score
+            )
+            hi = (
+                self.dspy_config.target_max
+                if self.dspy_config.target_max is not None
+                else self.dspy_config.max_score
+            )
+            range_note = (
+                f" Valid score range: [{lo:g}, {hi:g}]."
+                if (lo is not None and hi is not None)
+                else ""
+            )
             return (
-                "Read one task state and emit the single declared joint target "
-                "vector as a strict JSON object. Include every target_name exactly "
-                "once in declared order, add no coordinates, and never return a "
-                "scalar or positional array, including when K=1. The optimizer "
-                "uses unnormalized sum-L1 over coordinates. Declared target/oracle "
-                f"catalog: {rendered_catalog}."
+                "Read one task state and emit a single finite numeric prediction in "
+                "`prediction_json`. Return only the numeric value without extra prose."
+                f"{range_note} The optimizer uses L1 error against the observed target."
             )
         if kind == "g":
+            if names:
+                return (
+                    "Implement one shared task-state operator g for every tagged call "
+                    "role: leaf reduction, unary recompression, and binary merge. "
+                    "Preserve the information needed by the same joint readout f for "
+                    "all declared targets; do not create role-specific g programs. "
+                    "Unary recompression is the C2 domain and binary merge is the C3 "
+                    "training domain. Declared target/oracle catalog: "
+                    f"{rendered_catalog}."
+                )
             return (
                 "Implement one shared task-state operator g for every tagged call "
                 "role: leaf reduction, unary recompression, and binary merge. "
-                "Preserve the information needed by the same joint readout f for "
-                "all declared targets; do not create role-specific g programs. "
+                "Preserve the information needed by the readout f to predict the "
+                "target accurately; do not create role-specific g programs. "
                 "Unary recompression is the C2 domain and binary merge is the C3 "
-                "training domain. Declared target/oracle catalog: "
-                f"{rendered_catalog}."
+                "training domain."
             )
         raise ValueError(f"unknown DSPy program kind: {kind!r}")
 
@@ -1498,8 +2077,20 @@ class DSPyOptimizerMixin:
         instructions = self._dspy_signature_instructions(kind)
         if kind == "f":
             specification = "state -> prediction_json"
+            if self.dspy_config.f_signature_instructions:
+                instructions_source = "configured_task_owned"
+            elif self._dspy_has_custom_f_prompt_config():
+                instructions_source = "derived_from_prompt_config"
+            else:
+                instructions_source = "task_neutral_default"
         elif kind == "g":
             specification = "prompt -> state"
+            if self.dspy_config.g_signature_instructions:
+                instructions_source = "configured_task_owned"
+            elif self._dspy_active_role_policy() is not None:
+                instructions_source = "derived_from_role_prompt_policy"
+            else:
+                instructions_source = "task_neutral_default"
         else:
             raise ValueError(f"unknown DSPy program kind: {kind!r}")
         return {
@@ -1508,11 +2099,7 @@ class DSPyOptimizerMixin:
             "specification": specification,
             "target_names": list(self._dspy_target_names()),
             "target_oracle_ids": [str(value) for value in self.dspy_config.target_oracle_ids],
-            "instructions_source": (
-                "configured_task_owned"
-                if getattr(self.dspy_config, f"{kind}_signature_instructions")
-                else "task_neutral_default"
-            ),
+            "instructions_source": instructions_source,
             "instructions_sha256": hashlib.sha256(instructions.encode("utf-8")).hexdigest(),
         }
 
@@ -1738,6 +2325,55 @@ class DSPyOptimizerMixin:
             ) from exc
         self._dspy_module = dspy
         return dspy
+
+
+def _render_template_as_rubric(template: str) -> str:
+    """Render a PromptedLLM-style template into signature rubric instructions."""
+
+    rendered = str(template or "")
+    for placeholder, replacement in (
+        ("{text}", "<state>"),
+        ("{supervised_examples}", ""),
+        ("{f_supervised_examples}", ""),
+        ("{g_supervised_examples}", ""),
+        ("{metadata_json}", "{}"),
+        ("{target_name}", "<target>"),
+        ("{dimension}", "<target>"),
+    ):
+        rendered = rendered.replace(placeholder, replacement)
+    lines = [line.rstrip() for line in rendered.splitlines()]
+    cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+def _format_role_policy_instructions(
+    policy: RolePromptPolicy,
+    *,
+    sentinel: str | None = None,
+) -> str:
+    """Format RolePromptPolicy directives for DSPy ``g`` signature instructions."""
+
+    parts: list[str] = [
+        f"Leaf summarization guidance: {policy.leaf_system}",
+        f"Binary merge guidance: {policy.merge_system}",
+        f"Unary recompression guidance: {policy.recompress_system}",
+    ]
+    if policy.dimension:
+        parts.append(f"Target dimension: {policy.dimension}.")
+    if policy.custom_instruction:
+        parts.append(f"Additional task guidance: {policy.custom_instruction}")
+    if policy.section_headers:
+        headers_str = ", ".join(str(h) for h in policy.section_headers)
+        parts.append(f"Required section headers: {headers_str}.")
+    sent = str(sentinel or "").strip()
+    if sent:
+        parts.append(
+            f"No-mention sentinel rule: if a leaf or both merged children contain no "
+            f"relevant evidence, output ONLY `{sent}`; when merging one `{sent}` with "
+            "substantive evidence, keep all substantive evidence and drop any absence "
+            "disclaimer."
+        )
+    return "\n".join(parts)
 
 
 def _is_identity_g_artifact(artifact: Any) -> bool:

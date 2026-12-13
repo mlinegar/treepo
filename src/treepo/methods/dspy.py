@@ -17,7 +17,7 @@ from typing import Any, Mapping, Sequence
 
 from treepo.methods._dspy_optimizer import DSPyOptimizerMixin
 from treepo.methods._family_config import coerce_family_config
-from treepo.methods._llm_tree import fixed_llm_operator_name
+from treepo.methods._llm_tree import fixed_llm_operator_name, normalize_truncation_policy
 from treepo.methods.llm import (
     PromptedLLMFamily,
     PromptedLLMFamilyConfig,
@@ -25,6 +25,14 @@ from treepo.methods.llm import (
     resolve_prompted_client_and_predict_fn,
 )
 from treepo.state import state_to_dict
+
+_DEFAULT_DSPY_PROMPT_TEMPLATE = (
+    "Estimate the document-level target. Return only the requested output.\n\n"
+    "Document:\n{text}\n\nSupervised examples:\n{supervised_examples}\n\nOutput:"
+)
+_DEFAULT_DSPY_SYSTEM_PROMPT = (
+    "You are a DSPy program estimating tree root targets from supervised examples."
+)
 
 
 @dataclass(frozen=True)
@@ -40,13 +48,8 @@ class DSPyFamilyConfig:
     leaf_weight: float = 1.0
     merge_weight: float = 1.0
     f_record_source: str = "gold_state"
-    prompt_template: str = (
-        "Estimate the document-level target. Return only the requested output.\n\n"
-        "Document:\n{text}\n\nSupervised examples:\n{supervised_examples}\n\nOutput:"
-    )
-    system_prompt: str = (
-        "You are a DSPy program estimating tree root targets from supervised examples."
-    )
+    prompt_template: str = _DEFAULT_DSPY_PROMPT_TEMPLATE
+    system_prompt: str = _DEFAULT_DSPY_SYSTEM_PROMPT
     score_regex: str = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
     default_prediction: Any = None
     min_score: float | None = None
@@ -114,6 +117,10 @@ class DSPyFamilyConfig:
     role_prompt_policy: Mapping[str, Any] | Any = None
     trace_checkpoint_path: str | None = None
     compress_traces: bool = False
+    per_target_system_prompts: Mapping[str, str] = field(default_factory=dict)
+    per_target_prompt_templates: Mapping[str, str] = field(default_factory=dict)
+    truncation_policy: str | None = None
+    seed_train_tree_states: bool = False
 
     def __post_init__(self) -> None:
         names = tuple(str(value).strip() for value in (self.target_names or ()))
@@ -253,6 +260,14 @@ class DSPyFamilyConfig:
                 f"got {self.f_readout_mode!r}"
             )
         object.__setattr__(self, "f_readout_mode", readout_mode)
+        if not isinstance(self.seed_train_tree_states, bool):
+            raise ValueError("seed_train_tree_states must be a boolean")
+        if self.truncation_policy is not None:
+            object.__setattr__(
+                self,
+                "truncation_policy",
+                normalize_truncation_policy(self.truncation_policy),
+            )
 
 
 def _validate_no_truncation_budget(config: DSPyFamilyConfig) -> None:
@@ -277,6 +292,33 @@ def _validate_no_truncation_budget(config: DSPyFamilyConfig) -> None:
             if completion <= 0:
                 raise ValueError("max_completion_tokens must be positive")
             object.__setattr__(config, "max_completion_tokens", completion)
+        return
+    if raw["leaf_size_tokens"] is None and raw["lm_context_window_tokens"] is not None:
+        # Standalone context-window safety mode: enforce lm_context_window_tokens
+        # without requiring the full 4-field two-child leaf_size_tokens contract.
+        context = int(raw["lm_context_window_tokens"])
+        if context <= 0:
+            raise ValueError("lm_context_window_tokens must be positive")
+        object.__setattr__(config, "lm_context_window_tokens", context)
+        completion = 0
+        if raw["max_completion_tokens"] is not None:
+            completion = int(raw["max_completion_tokens"])
+            if completion <= 0:
+                raise ValueError("max_completion_tokens must be positive")
+            object.__setattr__(config, "max_completion_tokens", completion)
+        overhead = 0
+        if raw["prompt_template_overhead_tokens"] is not None:
+            overhead = int(raw["prompt_template_overhead_tokens"])
+            if overhead < 0:
+                raise ValueError("prompt_template_overhead_tokens must be non-negative")
+            object.__setattr__(config, "prompt_template_overhead_tokens", overhead)
+        if context - completion - overhead <= 0:
+            raise RuntimeError(
+                "DSPy available input budget is non-positive: "
+                f"lm_context_window_tokens={context} - "
+                f"max_completion_tokens={completion} - "
+                f"prompt_template_overhead_tokens={overhead} <= 0"
+            )
         return
     configured = [name for name, value in raw.items() if value is not None]
     if len(configured) != len(names):
@@ -438,7 +480,16 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
             f_readout_mode=str(self.dspy_config.f_readout_mode),
             section_headers=tuple(self.dspy_config.section_headers or ()),
             section_target_map=dict(self.dspy_config.section_target_map or {}),
+            per_target_system_prompts=dict(self.dspy_config.per_target_system_prompts or {}),
+            per_target_prompt_templates=dict(self.dspy_config.per_target_prompt_templates or {}),
             role_prompt_policy=self.dspy_config.role_prompt_policy,
+            truncation_policy=self.dspy_config.truncation_policy,
+            max_context_tokens=self.dspy_config.lm_context_window_tokens,
+            prompt_overhead_tokens=(
+                int(self.dspy_config.prompt_template_overhead_tokens)
+                if self.dspy_config.prompt_template_overhead_tokens is not None
+                else 512
+            ),
             trace_checkpoint_path=self.dspy_config.trace_checkpoint_path,
             compress_traces=bool(self.dspy_config.compress_traces),
             default_extra_body=dict(lm.get("extra_body") or lm.get("default_extra_body") or {}),
