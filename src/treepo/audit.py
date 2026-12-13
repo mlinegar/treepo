@@ -959,7 +959,7 @@ def single_call_zero_event_sample_size(
 ) -> int:
     """Smallest document count ``n`` achieving ``single_call_binomial_ucl(0, n, M, alpha) <= target_delta``.
 
-    Attains the Proposition 2(iii) minimax zero-failure floor (e.g., ``1916``
+    Attains the Proposition 3(iv) minimax zero-failure floor (e.g., ``1916``
     for ``M = 64`` exact-merge leaves and ``3804`` for ``M = 127`` calls at
     ``target_delta = 0.10, alpha = 0.05``).
     """

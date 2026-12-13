@@ -1813,13 +1813,12 @@ def _dsl_ols_fwl(
             )
 
             # Groups with n_g == 2 and N_g > 2: add shift-invariant group-level T_3 variance
-            # with finite-population correction (avoids 0 variance from symmetric 2-unit LOO
-            # and avoids the spurious O(mu_c) term of uncentered Hajek LOO).
+            # (across-group dispersion of theta3_g already estimates Var_SRSWOR(theta3_g);
+            # census groups N_g == 2 are excluded by mask2_g, so no extra fpc_g factor).
             mask2_g = (n_g_s == 2) & (n_g > 2)
             if eff_lam != 0.0 and np.any(mask2_g):
                 w_tot = float(np.sum(np.maximum(n_g - 1.0, 0.0)))
                 theta3_bar = np.sum(delta3_g, axis=0) / max(w_tot, 1.0)
-                fpc_g = np.maximum(0.0, 1.0 - n_g_s / np.maximum(n_g.astype(float), 1.0))
                 if cl_s_compact is not None:
                     g_is_2 = mask2_g[g_s]
                     u2_unit = np.zeros((n, k), dtype=float)
@@ -1828,7 +1827,7 @@ def _dsl_ols_fwl(
                         u2_unit[g_is_2] = (
                             0.5
                             * eff_lam
-                            * ((n_g[gs2] - 1.0) * np.sqrt(fpc_g[gs2]))[:, None]
+                            * (n_g[gs2] - 1.0)[:, None]
                             * (theta3_g[gs2] - theta3_bar[None, :])
                         )
                     u2_cl = _sum_by_group(u2_unit, cl_s_compact, n_clusters_s)
@@ -1841,7 +1840,7 @@ def _dsl_ols_fwl(
                     n2_active = int(np.sum(mask2_g))
                     dof2 = (float(n2_active) / float(n2_active - 1)) if n2_active >= 2 else 1.0
                     dt2 = eff_lam * (theta3_g[mask2_g] - theta3_bar[None, :])
-                    w2 = ((n_g[mask2_g] - 1.0) ** 2) * fpc_g[mask2_g] * dof2
+                    w2 = ((n_g[mask2_g] - 1.0) ** 2) * dof2
                     meat_fp = meat_fp + ((dt2.T * w2) @ dt2) / float(pop_n * pop_n)
         else:
             # Strict sub-group stratification: shift-invariant Hajek LOO projection of T_3 on (e_t, r_t).
