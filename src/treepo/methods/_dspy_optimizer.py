@@ -625,12 +625,38 @@ class DSPyOptimizerMixin:
             fallback=self._dspy_f_program,
             create=False,
         )
+        is_identity_g = _is_identity_g_artifact(g)
         g_program = self._dspy_resolve_program(
             g,
             kind="g",
             fallback=self._dspy_g_program,
             create=False,
         )
+        if (
+            g_program is None
+            and not is_identity_g
+            and g is None
+            and self.dspy_config.optimizer != "none"
+            and (
+                bool(self.dspy_config.seed_train_tree_states)
+                or self._dspy_budget_enabled()
+                or self.dspy_config.role_prompt_policy is not None
+            )
+            and (
+                self._dspy_lm_configured()
+                or self._dspy_module is not None
+                or self._chat_client is not None
+            )
+        ):
+            # At iter_00 (before train_g runs) under g_mode="learned", use the
+            # uncompiled zero-shot g program rather than bypassing with raw
+            # full-document identity text (which can overflow lm_context_window_tokens
+            # and does not measure the zero-shot C-Tree baseline).
+            try:
+                g_program = self._dspy_new_program("g")
+            except ImportError:
+                if self._chat_client is not None:
+                    g_program = self._wrap_chat_as_g_program()
         if f_program is None:
             if g_program is not None and (
                 self.predict_fn is not None or self._chat_client is not None
@@ -694,8 +720,23 @@ class DSPyOptimizerMixin:
             }
         )
 
+        skip_eval_overflow = self.dspy_config.truncation_policy == "skip_overflow"
+
         def _run_g_prompt(prompt: str, *, label: str) -> CallExecutionOutcome:
-            self._dspy_assert_input_budget(label=label, fields={"prompt": prompt})
+            if self._dspy_budget_enabled() and skip_eval_overflow:
+                tok = self._dspy_count_tokens(prompt)
+                avail = self._dspy_available_input_tokens()
+                if tok > avail:
+                    return CallExecutionOutcome(
+                        text="",
+                        status="context_overflow",
+                        error=(
+                            f"input exceeds lm_context_window_tokens for {label} "
+                            f"({tok} > {avail})"
+                        ),
+                    )
+            else:
+                self._dspy_assert_input_budget(label=label, fields={"prompt": prompt})
             started = time.perf_counter()
             total_usage = TokenUsage()
             retries = 0
@@ -733,10 +774,27 @@ class DSPyOptimizerMixin:
                         retries += 1
                         self._on_refusal_retry(1)
                         current_prompt = f"{prompt}\n\n{policy.refusal_correction_prompt}"
-                        self._dspy_assert_input_budget(
-                            label=f"{label} (refusal correction)",
-                            fields={"prompt": current_prompt},
-                        )
+                        if self._dspy_budget_enabled() and skip_eval_overflow:
+                            tok = self._dspy_count_tokens(current_prompt)
+                            avail = self._dspy_available_input_tokens()
+                            if tok > avail:
+                                return CallExecutionOutcome(
+                                    text=last_state,
+                                    usage=total_usage,
+                                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                                    meta_refusal_detected=True,
+                                    meta_refusal_retries=retries,
+                                    status="context_overflow",
+                                    error=(
+                                        f"refusal correction exceeds lm_context_window_tokens "
+                                        f"({tok} > {avail})"
+                                    ),
+                                )
+                        else:
+                            self._dspy_assert_input_budget(
+                                label=f"{label} (refusal correction)",
+                                fields={"prompt": current_prompt},
+                            )
                 return CallExecutionOutcome(
                     text=last_state,
                     usage=total_usage,
@@ -833,11 +891,24 @@ class DSPyOptimizerMixin:
                 effective_state = _trace_text(trace) or root_state
             else:
                 effective_state = root_state
+            if any(n.status == "context_overflow" for n in nodes):
+                err = next((n.error for n in nodes if n.error), "input exceeds lm_context_window_tokens")
+                return None, [], "context_overflow", err
             if any(n.status == "g_error" for n in nodes) or not effective_state.strip():
                 err = next((n.error for n in nodes if n.error), "empty_root_state")
                 return None, [], "g_error", err
             if any(n.status == "meta_refusal" for n in nodes):
                 return None, [], "meta_refusal", "meta_refusal_detected"
+            if self._dspy_budget_enabled() and skip_eval_overflow:
+                tok = self._dspy_count_tokens(effective_state)
+                avail = self._dspy_available_input_tokens()
+                if tok > avail:
+                    return (
+                        None,
+                        [],
+                        "context_overflow",
+                        f"f program input exceeds lm_context_window_tokens ({tok} > {avail})",
+                    )
             names = self._dspy_target_names()
             if names and self.config.f_readout_mode == "per_target_section":
                 return self._score_dspy_per_target_sections(

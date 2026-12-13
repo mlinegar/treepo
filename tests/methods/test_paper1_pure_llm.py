@@ -2738,3 +2738,158 @@ def test_stage2_s3_per_target_section_missing_header_aliases_and_sentinel_teleme
     assert dspy_telem["leaf_sentinel_count"] == 1
     assert dspy_telem["section_no_mention_count"] == 1
     assert dspy_telem["section_header_missing_count"] == 1
+
+
+def test_stage2_iter00_zero_shot_g_prevents_raw_doc_overflow(tmp_path: Path) -> None:
+    """At iter_00 under g_mode='learned', DSPy evaluates via uncompiled zero-shot g.
+
+    Long multi-leaf documents whose raw concatenated text exceeds
+    ``lm_context_window_tokens`` (e.g. 32,768 tokens) must be compressed bottom-up
+    by zero-shot ``g`` rather than passed raw into ``f_program`` as identity text.
+    """
+    from types import SimpleNamespace
+
+    f_states_seen: list[str] = []
+    g_prompts_seen: list[str] = []
+
+    class _FakeSig:
+        def __init__(self, fields: Any, *, instructions: str = "") -> None:
+            self.fields = fields
+            self.instructions = instructions
+
+    class _FakePredict:
+        def __init__(self, sig: Any, *, instructions: str | None = None) -> None:
+            self.signature = sig
+            self.instructions = (
+                instructions
+                if instructions is not None
+                else getattr(sig, "instructions", "")
+            )
+            self.kind = "f" if "prediction_json" in getattr(sig, "fields", {}) else "g"
+
+        def __call__(self, **kwargs: Any) -> Any:
+            if self.kind == "f":
+                state = str(kwargs.get("state") or "")
+                f_states_seen.append(state)
+                return SimpleNamespace(prediction_json="15.0")
+            prompt = str(kwargs.get("prompt") or "")
+            g_prompts_seen.append(prompt)
+            return SimpleNamespace(state="Compact bounded C-Tree summary.")
+
+        def save(self, path: str, save_program: bool = False) -> None:
+            del save_program
+            Path(path).write_text(
+                json.dumps({"kind": self.kind, "instructions": self.instructions}),
+                encoding="utf-8",
+            )
+
+        def load(self, path: str) -> None:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+            self.instructions = str(payload["instructions"])
+
+    fake_dspy = SimpleNamespace(
+        Signature=_FakeSig,
+        InputField=lambda **kw: dict(kw),
+        OutputField=lambda **kw: dict(kw),
+        Predict=_FakePredict,
+        Module=_FakePredict,
+    )
+
+    class _NoopCompiler:
+        def __init__(self) -> None:
+            self.kinds: list[str] = []
+
+        def compile(self, *, program, kind, **_kwargs: Any):
+            self.kinds.append(str(kind))
+            return program
+
+    # 8 leaves x 6,000 bytes each = 48,000+ UTF-8 bytes raw doc > 32,768-token window,
+    # while every single leaf (~6K bytes) fits cleanly inside the 29,952-token available budget!
+    leaves = [f"LEAF_{idx}_BODY " + ("policy " * 850) for idx in range(8)]
+    long_train = _with_node_labels(
+        build_balanced_tree_record(
+            tree_id="long_train_0",
+            doc_id="long_train_0",
+            leaves=leaves,
+            root_label=15.0,
+            metadata={"split": "train"},
+        ),
+        default_label=15.0,
+    )
+    long_eval = _with_node_labels(
+        build_balanced_tree_record(
+            tree_id="long_eval_0",
+            doc_id="long_eval_0",
+            leaves=leaves,
+            root_label=15.0,
+            metadata={"split": "test"},
+        ),
+        default_label=15.0,
+    )
+    assert len(long_eval.text.encode("utf-8")) > 32768
+
+    compiler = _NoopCompiler()
+    res = treepo.fit(
+        {
+            "family": "dspy",
+            "f_mode": "frozen",
+            "g_mode": "learned",
+            "local_law_weight": 1.0,
+            "train_data": [long_train],
+            "eval_data": [long_eval],
+            "backend_config": {
+                "optimizer": "bootstrap",
+                "validation_fraction": 0.0,
+                "seed_train_tree_states": True,
+                "lm_context_window_tokens": 32768,
+                "max_completion_tokens": 768,
+                "prompt_template_overhead_tokens": 2048,
+                "system_prompt": "Score manifesto RILE on [-100, 100].",
+                "prompt_template": "Rate RILE:\n{text}",
+                "role_prompt_policy": RolePromptPolicy(),
+                "allow_identity_g_targets": False,
+                "require_g_reference_state": False,
+                "compiler": compiler,
+                "dspy_module": fake_dspy,
+                "audit_laws": False,
+                "output_dir": str(tmp_path / "dspy_iter00_long"),
+            },
+            "axis": {"max_iterations": 2, "leaf_count": 8},
+        }
+    )
+
+    assert res.status == "success"
+    assert compiler.kinds == ["g"]
+    assert np.allclose(res.scores, [15.0])
+    # Both iter_00 (zero-shot g) and iter_02 (compiled g) passed compact summaries into f,
+    # NEVER the raw >32K-token full document!
+    assert len(f_states_seen) >= 2
+    assert all(len(s.encode("utf-8")) < 512 for s in f_states_seen)
+    assert all("LEAF_0_BODY" not in s for s in f_states_seen)
+    assert len(g_prompts_seen) >= 15
+
+    # Also verify truncation_policy="skip_overflow" handles an individually huge leaf cleanly at eval
+    from treepo.methods.dspy import DSPyFamily, DSPyFamilyConfig
+
+    ovf_leaf = "OVERSIZE_LEAF " + ("token " * 500)
+    ovf_tree = build_balanced_tree_record(
+        tree_id="ovf_eval",
+        doc_id="ovf_eval",
+        leaves=[ovf_leaf, "short leaf"],
+        root_label=10.0,
+        metadata={"split": "test"},
+    )
+    ovf_family = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            lm_context_window_tokens=200,
+            truncation_policy="skip_overflow",
+            audit_laws=False,
+        ),
+        dspy_module=fake_dspy,
+        token_count_fn=lambda text: len(str(text).split()),
+    )
+    ovf_f = ovf_family.initial_frozen_f_artifact(output_dir=tmp_path / "ovf_f")
+    preds = ovf_family.score_roots_with_f(f=ovf_f, g=None, trees=[ovf_tree])
+    assert preds == [None]
+    assert ovf_family.last_eval_telemetry()["overflow_count"] == 1
