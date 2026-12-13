@@ -165,6 +165,5 @@ def test_citation_cff_is_valid_yaml_and_matches_package_version() -> None:
     assert isinstance(data, dict)
     assert str(data["cff-version"]) == "1.2.0"
     assert str(data["version"]) == pkg_version
-    assert str(data["preferred-citation"]["version"]) == pkg_version
     assert data["authors"]
     assert "treepo" in str(data["repository-code"])

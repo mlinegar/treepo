@@ -1,7 +1,5 @@
 cff-version: 1.2.0
-message: >-
-  If you use treepo in academic work, please cite the software package and the
-  accompanying C-TreePO measurement and local-law auditing paper.
+message: "If you use treepo in academic work, please cite this software package."
 title: "treepo: Composable Tree Operators, Local-Law Auditing, and Design-Based Inference"
 type: software
 version: "0.2.0"
@@ -33,12 +31,3 @@ keywords:
   - ppi
   - text-as-data
   - political-science
-preferred-citation:
-  type: software
-  title: "treepo: Composable Tree Operators, Local-Law Auditing, and Design-Based Inference"
-  version: "0.2.0"
-  year: 2026
-  authors:
-    - family-names: Linegar
-      given-names: Mitchell
-  repository-code: "https://github.com/mlinegar/treepo"

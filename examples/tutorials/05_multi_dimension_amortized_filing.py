@@ -68,7 +68,45 @@ from treepo.viz import write_tree_visualization_html
 DIMENSIONS = ("economic", "environment", "eu_integration", "decentralization")
 SECTION_HEADERS = tuple(d.upper() for d in DIMENSIONS)
 SECTION_TARGET_MAP = dict(zip(DIMENSIONS, SECTION_HEADERS))
+PER_TARGET_PROMPT_TEMPLATES = {
+    "economic": (
+        "SCORE_SECTION [{dimension}]: Score the filing's economic policy position on a "
+        "1.0 to 9.0 scale (1.0 = strong state intervention and redistribution, "
+        "9.0 = strong free-market openness). Return ONLY one numeric score in [1.0, 9.0].\n\n"
+        "{text}\n\nScore:"
+    ),
+    "environment": (
+        "SCORE_SECTION [{dimension}]: Score the filing's environmental commitment on a "
+        "1.0 to 9.0 scale (1.0 = economic growth over regulation, "
+        "9.0 = strong decarbonization and conservation). Return ONLY one numeric score in [1.0, 9.0].\n\n"
+        "{text}\n\nScore:"
+    ),
+    "eu_integration": (
+        "SCORE_SECTION [{dimension}]: Score the filing's European integration stance on a "
+        "1.0 to 9.0 scale (1.0 = strongly euroskeptical, "
+        "9.0 = strongly pro-European coordination). Return ONLY one numeric score in [1.0, 9.0].\n\n"
+        "{text}\n\nScore:"
+    ),
+    "decentralization": (
+        "SCORE_SECTION [{dimension}]: Score the filing's decentralization stance on a "
+        "1.0 to 9.0 scale (1.0 = centralized national authority, "
+        "9.0 = strong subnational and municipal autonomy). Return ONLY one numeric score in [1.0, 9.0].\n\n"
+        "{text}\n\nScore:"
+    ),
+}
 _TAG_RE = re.compile(r"(ECONOMIC|ENVIRONMENT|EU_INTEGRATION|DECENTRALIZATION)=([+-]?\d+(?:\.\d+)?)")
+
+
+def _safe_float(value: Any) -> float:
+    """Convert a readout entry to float, mapping None or unparseable values to NaN."""
+
+    if value is None:
+        return float("nan")
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    return out if np.isfinite(out) else float("nan")
 
 
 def build_multi_dimension_corpus(n_docs: int = 16) -> dict[str, Any]:
@@ -161,7 +199,7 @@ def make_multidim_responder() -> tuple[Any, dict[str, int]]:
         p_toks = approx_tokens(sys_text + "\n" + user_text)
 
         # 1. Per-target section readout f call
-        if "SCORE_SECTION:" in user_text:
+        if "SCORE_SECTION" in user_text:
             with lock:
                 counts["f_readout"] += 1
             found = _TAG_RE.findall(user_text)
@@ -300,10 +338,11 @@ def main(argv: list[str] | None = None) -> int:
                     "f_readout_mode": "per_target_section",
                     "section_headers": SECTION_HEADERS,
                     "section_target_map": SECTION_TARGET_MAP,
+                    "per_target_prompt_templates": PER_TARGET_PROMPT_TEMPLATES,
                     "root_target_partial": True,
                     "truncation_policy": "skip_overflow",
                     "prompt_template": (
-                        "SCORE_SECTION: Return ONLY one numeric score in [1.0, 9.0].\n\n"
+                        "SCORE_SECTION [{dimension}]: Return ONLY one numeric score in [1.0, 9.0].\n\n"
                         "{text}\n\nScore:"
                     ),
                     "min_score": 1.0,
@@ -406,11 +445,22 @@ def main(argv: list[str] | None = None) -> int:
         fine_by_dim: dict[str, np.ndarray] = {}
         coarse_by_dim: dict[str, np.ndarray] = {}
         for dim in DIMENSIONS:
-            a = np.array([float(row[dim]) for row in preds_fine.scores], dtype=float)
-            b = np.array([float(row[dim]) for row in preds_coarse.scores], dtype=float)
+            a = np.array(
+                [_safe_float(row.get(dim) if isinstance(row, dict) else None) for row in preds_fine.scores],
+                dtype=float,
+            )
+            b = np.array(
+                [_safe_float(row.get(dim) if isinstance(row, dict) else None) for row in preds_coarse.scores],
+                dtype=float,
+            )
             fine_by_dim[dim] = a
             coarse_by_dim[dim] = b
-            diag = cross_tree_disagreement_bound(a, b, eps=0.10, n_boot=1000, seed=0)
+            valid = np.isfinite(a) & np.isfinite(b)
+            if not np.any(valid):
+                diag_by_dim[dim] = {"n_obs": 0, "skipped_nonfinite": int(a.size)}
+                print(f"{dim:<18} {'n/a':>10} {'n/a':>10} {'n/a':>12} {'[no finite pairs]':>19}")
+                continue
+            diag = cross_tree_disagreement_bound(a[valid], b[valid], eps=0.10, n_boot=1000, seed=0)
             diag_by_dim[dim] = diag.to_dict()
             print(
                 f"{dim:<18} {diag.mean_abs_diff:>10.4f} {100.0 * diag.disagreement_rate:>9.1f}% "
@@ -441,13 +491,19 @@ def main(argv: list[str] | None = None) -> int:
         # Step 5: Audit 2 — Disagreement-stratified design-based inference
         # -------------------------------------------------------------------
         primary_dim = "economic"
-        y_hat_econ = fine_by_dim[primary_dim]
-        y_gold_econ = np.array([full_gold[i][primary_dim] for i in range(n_docs)], dtype=float)
-        disagree_econ = np.abs(fine_by_dim[primary_dim] - coarse_by_dim[primary_dim])
+        valid_econ = np.isfinite(fine_by_dim[primary_dim]) & np.isfinite(coarse_by_dim[primary_dim])
+        y_hat_econ = fine_by_dim[primary_dim][valid_econ]
+        y_gold_econ = np.array(
+            [full_gold[i][primary_dim] for i in range(n_docs) if valid_econ[i]], dtype=float
+        )
+        disagree_econ = np.abs(
+            fine_by_dim[primary_dim][valid_econ] - coarse_by_dim[primary_dim][valid_econ]
+        )
         true_mean_econ = float(np.mean(y_gold_econ))
 
+        n_strat = min(8, max(4, y_hat_econ.size // 2))
         alloc = allocate_disagreement_strata(
-            disagree_econ, n_total=8, n_strata=2, strategy="neyman_proxy", pi_min=0.10
+            disagree_econ, n_total=n_strat, n_strata=2, strategy="neyman_proxy", pi_min=0.10
         )
         strat_idx = alloc.sample_indices(np.random.default_rng(7))
         strat_res = stratified_difference_estimate(

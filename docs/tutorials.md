@@ -153,8 +153,9 @@ bias, heteroskedastic cross-tree disagreement, one noisy policy dimension
    `stratified_difference_estimate(..., power_tune=True)`) and SRSWOR subgroup
    contrasts (`subgroup_contrast_srswor`).
 2. **Noisy-dimension protection**: shows plain DSL inflating variance on a weak
-   proxy while cross-fit PPI++ shrinks $\widehat{\lambda} \in [0, 1]$ to match
-   or beat gold-only precision.
+   proxy while cross-fit PPI++ shrinks $\widehat{\lambda} \in [0, 1]$ to nearly
+   match gold-only precision (`0.1163` vs. `0.1133`, slashing plain DSL's
+   `0.2197` SE nearly in half).
 3. **Downstream Case B Country-FE Party-Clustered OLS**: runs
    `dsl_ols_regression(..., fe_groups=country_ids, clusters=party_ids)` with a
    group-stratified design (`allocate_group_stratified_sample`), correcting

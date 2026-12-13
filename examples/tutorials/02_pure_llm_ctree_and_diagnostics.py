@@ -148,7 +148,7 @@ def make_offline_responder(*, inject_one_refusal: bool = True):
     """Create a deterministic OpenAI-compatible mock responder for Tutorial 02."""
 
     lock = threading.Lock()
-    state = {"refusal_injected": False, "merge_depth_counter": 0}
+    state = {"refusal_injected": False}
 
     def responder(payload: dict[str, Any], _call_idx: int) -> tuple[int, dict[str, Any]]:
         messages = list(payload.get("messages") or ())
@@ -203,7 +203,7 @@ def make_offline_responder(*, inject_one_refusal: bool = True):
 
         # 3. Leaf g call
         cues = _CUE_RE.findall(user_text)
-        if not cues or ("PROCEDURAL_BOILERPLATE" in user_text and not cues):
+        if not cues:
             return ok_completion(NO_MENTION_SENTINEL, prompt_tokens=p_toks)
         m_sum = sum(int(v) for k, v in cues if k == "PRO_MARKET")
         w_sum = sum(int(v) for k, v in cues if k == "PRO_WELFARE")
@@ -361,11 +361,14 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         ov_telem = dict(ov_res.artifacts.get("llm_telemetry") or {})
-        calls_during_ov = (len(srv.chat_requests) - calls_before_ov) if srv is not None else None
+        calls_during_ov = (
+            len(srv.chat_requests) - calls_before_ov
+            if srv is not None
+            else int(ov_telem.get("total_calls", 0))
+        )
         assert int(ov_telem.get("overflow_count", 0)) == 1
         assert np.isnan(ov_res.scores[0])
-        if is_offline:
-            assert calls_during_ov == 0, "skip_overflow must not send truncated HTTP calls"
+        assert calls_during_ov == 0, "skip_overflow must not send truncated HTTP calls"
 
         print("\n[Step 2] Fail-Closed Overflow Protection (truncation_policy='skip_overflow'):")
         print(

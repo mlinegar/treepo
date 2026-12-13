@@ -136,8 +136,10 @@ def main(argv: list[str] | None = None) -> int:
             "root": False,
         },
         "accidental_repair": {
-            # leaf_0 fails, merge_01 fails (ineligible), yet root happens to agree
-            # with the gold target (repaired_after_failure=True).
+            # leaf_0 fails, merge_01 fails (ineligible), yet the root state happens to
+            # satisfy task/contextual sufficiency Z ~_eps X (repaired_after_failure=True).
+            # Note: CallNode.sufficient represents contextual task sufficiency (backed by
+            # a faithful witness or separating probes), not merely scalar readout agreement.
             "leaf_0": False,
             "leaf_1": True,
             "leaf_2": True,
@@ -331,6 +333,11 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"\n[Part C] Practical Audit Cost Boundary (L={n_leaves}, K={k_calls} calls, "
         f"m={m_audit} audited/doc, alpha={alpha}, x=0 failures):"
+    )
+    print(
+        "  Note: Rows 3-6 (B=64) bound fully-observed per-document F_T in [0, 64] BEFORE\n"
+        f"  sub-tree HT 1/rho_min inflation (m=10/127 would inflate upper range to "
+        f"kappa = 64 / (10/127) = {f_max / rho_min:.1f})."
     )
     uhdr = f"{'Finite-Sample 95% UCL':<39} {'n for <0.10':>11} {'n=29':>8} {'n=379':>8} {'n=2621':>8}"
     print(uhdr)
