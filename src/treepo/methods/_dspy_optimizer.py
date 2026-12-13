@@ -1688,12 +1688,24 @@ class DSPyOptimizerMixin:
         dspy = self._require_dspy()
         native_train = [_native_example(dspy, row) for row in trainset]
         native_val = [_native_example(dspy, row) for row in valset]
+        label_only_g_trainset = str(kind) == "g" and not any(
+            str(
+                (row.get("state", "") if isinstance(row, Mapping) else getattr(row, "state", ""))
+                or ""
+            ).strip()
+            for row in trainset
+        )
         lm = self._dspy_lm(dspy)
         context = (
             dspy.context(lm=lm) if lm is not None and hasattr(dspy, "context") else nullcontext()
         )
         with context:
-            optimizer = self._dspy_native_optimizer(dspy, metric, lm=lm)
+            optimizer = self._dspy_native_optimizer(
+                dspy,
+                metric,
+                lm=lm,
+                label_only_g_trainset=label_only_g_trainset,
+            )
             try:
                 compile_parameters = inspect.signature(optimizer.compile).parameters
             except (TypeError, ValueError):
@@ -1710,9 +1722,22 @@ class DSPyOptimizerMixin:
             raise RuntimeError("DSPy optimizer returned None")
         return compiled
 
-    def _dspy_native_optimizer(self, dspy: Any, metric: Any, *, lm: Any = None) -> Any:
+    def _dspy_native_optimizer(
+        self,
+        dspy: Any,
+        metric: Any,
+        *,
+        lm: Any = None,
+        label_only_g_trainset: bool = False,
+    ) -> Any:
         name = str(self.dspy_config.optimizer)
         kwargs = dict(self.dspy_config.optimizer_kwargs or {})
+        if label_only_g_trainset and name in {"bootstrap", "bootstrap_random_search", "mipro"}:
+            # Label-only g rows carry state="" (supervision comes from the judge
+            # metric, not gold reference summaries). Defaulting max_labeled_demos=0
+            # prevents DSPy from injecting empty-state (prompt -> "") demos that
+            # bloat prompt tokens and poison compiled programs.
+            kwargs.setdefault("max_labeled_demos", 0)
         if name == "bootstrap":
             cls = getattr(dspy, "BootstrapFewShot")
             return cls(metric=metric, **kwargs)
@@ -2071,17 +2096,15 @@ class DSPyOptimizerMixin:
             if self._dspy_has_custom_f_prompt_config():
                 return self._dspy_derived_f_signature_instructions()
             return self._dspy_default_signature_instructions("f")
+        if configured:
+            return str(configured)
+        base = self._dspy_default_signature_instructions("g")
         active_policy = self._dspy_active_role_policy()
-        policy_block = (
-            _format_role_policy_instructions(
+        if active_policy is not None:
+            policy_block = _format_role_policy_instructions(
                 active_policy,
                 sentinel=self.dspy_config.no_mention_sentinel,
             )
-            if active_policy is not None
-            else ""
-        )
-        base = str(configured or self._dspy_default_signature_instructions("g"))
-        if policy_block:
             return f"{base}\n\n{policy_block}"
         return base
 

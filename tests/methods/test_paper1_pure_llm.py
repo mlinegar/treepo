@@ -2893,3 +2893,206 @@ def test_stage2_iter00_zero_shot_g_prevents_raw_doc_overflow(tmp_path: Path) -> 
     preds = ovf_family.score_roots_with_f(f=ovf_f, g=None, trees=[ovf_tree])
     assert preds == [None]
     assert ovf_family.last_eval_telemetry()["overflow_count"] == 1
+
+
+def test_stage2_label_only_g_max_labeled_demos_zero_and_no_g_instruction_duplication(
+    tmp_path: Path,
+) -> None:
+    """Label-only g trainsets auto-set max_labeled_demos=0; explicit g instructions do not duplicate policy."""
+    from types import SimpleNamespace
+
+    from treepo.methods.dspy import DSPyFamily, DSPyFamilyConfig
+
+    optimizer_init_kwargs: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeExample:
+        def __init__(self, **values: Any) -> None:
+            self._values = dict(values)
+            for k, v in values.items():
+                setattr(self, k, v)
+
+        def with_inputs(self, *_names: str) -> "_FakeExample":
+            return self
+
+    class _FakeSig:
+        def __init__(self, fields: Any, *, instructions: str = "") -> None:
+            self.fields = fields
+            self.instructions = instructions
+
+    class _FakePredict:
+        def __init__(self, sig: Any, *, instructions: str | None = None) -> None:
+            self.signature = sig
+            self.instructions = (
+                instructions
+                if instructions is not None
+                else getattr(sig, "instructions", "")
+            )
+            self.kind = "f" if "prediction_json" in getattr(sig, "fields", {}) else "g"
+
+        def __call__(self, **_kwargs: Any) -> Any:
+            if self.kind == "f":
+                return SimpleNamespace(prediction_json="10.0")
+            return SimpleNamespace(state="Compact state.")
+
+        def save(self, path: str, save_program: bool = False) -> None:
+            del save_program
+            Path(path).write_text('{"kind": "prog"}', encoding="utf-8")
+
+        def load(self, path: str) -> None:
+            del path
+
+    def _make_fake_opt(opt_name: str):
+        class _FakeOpt:
+            def __init__(self, metric: Any, **kwargs: Any) -> None:
+                del metric
+                optimizer_init_kwargs.append((opt_name, dict(kwargs)))
+
+            def compile(self, program: Any, *, trainset: Any, valset: Any = None) -> Any:
+                del trainset, valset
+                return program
+
+        return _FakeOpt
+
+    fake_dspy = SimpleNamespace(
+        Signature=_FakeSig,
+        InputField=lambda **kw: dict(kw),
+        OutputField=lambda **kw: dict(kw),
+        Predict=_FakePredict,
+        Module=_FakePredict,
+        Example=_FakeExample,
+        BootstrapFewShot=_make_fake_opt("BootstrapFewShot"),
+        BootstrapFewShotWithRandomSearch=_make_fake_opt("BootstrapFewShotWithRandomSearch"),
+        MIPROv2=_make_fake_opt("MIPROv2"),
+    )
+
+    trees = [
+        _with_node_labels(
+            build_balanced_tree_record(
+                tree_id=f"ld_{i}",
+                doc_id=f"ld_{i}",
+                leaves=[f"doc {i} leaf A", f"doc {i} leaf B"],
+                root_label=10.0,
+                metadata={"split": "train"},
+            ),
+            default_label=10.0,
+        )
+        for i in range(2)
+    ]
+
+    # 1a. Label-only g trainset (state="") -> max_labeled_demos=0 auto-applied for bootstrap_random_search
+    for opt_name, expected_cls in (
+        ("bootstrap_random_search", "BootstrapFewShotWithRandomSearch"),
+        ("bootstrap", "BootstrapFewShot"),
+        ("mipro", "MIPROv2"),
+    ):
+        optimizer_init_kwargs.clear()
+        fam = DSPyFamily(
+            config=DSPyFamilyConfig(
+                optimizer=opt_name,
+                validation_fraction=0.0,
+                allow_identity_g_targets=False,
+                require_g_reference_state=False,
+                audit_laws=False,
+            ),
+            dspy_module=fake_dspy,
+        )
+        frozen_f = fam.initial_frozen_f_artifact(output_dir=tmp_path / f"f_{opt_name}")
+        fam.train_g(
+            g_init=None,
+            f=frozen_f,
+            traces=trees,
+            output_dir=tmp_path / f"g_{opt_name}",
+            iteration=2,
+        )
+        assert len(optimizer_init_kwargs) == 1
+        assert optimizer_init_kwargs[0][0] == expected_cls
+        assert optimizer_init_kwargs[0][1].get("max_labeled_demos") == 0
+
+    # 1b. Explicit user override in optimizer_kwargs is respected
+    optimizer_init_kwargs.clear()
+    fam_override = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap_random_search",
+            optimizer_kwargs={"max_labeled_demos": 3},
+            validation_fraction=0.0,
+            allow_identity_g_targets=False,
+            require_g_reference_state=False,
+            audit_laws=False,
+        ),
+        dspy_module=fake_dspy,
+    )
+    fam_override.train_g(
+        g_init=None,
+        f=fam_override.initial_frozen_f_artifact(output_dir=tmp_path / "f_ov"),
+        traces=trees,
+        output_dir=tmp_path / "g_ov",
+        iteration=2,
+    )
+    assert optimizer_init_kwargs[0][1].get("max_labeled_demos") == 3
+
+    # 1c. Non-empty reference states do NOT force max_labeled_demos=0
+    optimizer_init_kwargs.clear()
+    fam_ref = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap_random_search",
+            validation_fraction=0.0,
+            allow_identity_g_targets=True,
+            require_g_reference_state=False,
+            audit_laws=False,
+        ),
+        dspy_module=fake_dspy,
+    )
+    fam_ref.train_g(
+        g_init=None,
+        f=fam_ref.initial_frozen_f_artifact(output_dir=tmp_path / "f_ref"),
+        traces=trees,
+        output_dir=tmp_path / "g_ref",
+        iteration=2,
+    )
+    assert "max_labeled_demos" not in optimizer_init_kwargs[0][1]
+
+    # 2. Explicit g_signature_instructions + role_prompt_policy MUST NOT duplicate policy text
+    policy = RolePromptPolicy(
+        leaf_system="UNIQUE_LEAF_SYSTEM_GUIDANCE_TOKEN",
+        merge_system="UNIQUE_MERGE_SYSTEM_GUIDANCE_TOKEN",
+    )
+    explicit_g_instr = (
+        "Custom shared-g header.\n"
+        f"Leaf: {policy.leaf_system}\n"
+        f"Merge: {policy.merge_system}"
+    )
+    fam_explicit = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            g_signature_instructions=explicit_g_instr,
+            role_prompt_policy=policy,
+            no_mention_sentinel=NO_MENTION_SENTINEL,
+        ),
+        dspy_module=fake_dspy,
+    )
+    rendered_explicit = fam_explicit._dspy_signature_instructions("g")
+    assert rendered_explicit == explicit_g_instr
+    assert rendered_explicit.count("UNIQUE_LEAF_SYSTEM_GUIDANCE_TOKEN") == 1
+    assert rendered_explicit.count("UNIQUE_MERGE_SYSTEM_GUIDANCE_TOKEN") == 1
+    assert (
+        fam_explicit._dspy_signature_contract("g")["instructions_source"]
+        == "configured_task_owned"
+    )
+
+    # Without explicit g_signature_instructions, policy is still derived cleanly once
+    fam_derived = DSPyFamily(
+        config=DSPyFamilyConfig(
+            optimizer="bootstrap",
+            g_signature_instructions=None,
+            role_prompt_policy=policy,
+            no_mention_sentinel=NO_MENTION_SENTINEL,
+        ),
+        dspy_module=fake_dspy,
+    )
+    rendered_derived = fam_derived._dspy_signature_instructions("g")
+    assert rendered_derived.count("UNIQUE_LEAF_SYSTEM_GUIDANCE_TOKEN") == 1
+    assert rendered_derived.count("UNIQUE_MERGE_SYSTEM_GUIDANCE_TOKEN") == 1
+    assert (
+        fam_derived._dspy_signature_contract("g")["instructions_source"]
+        == "derived_from_role_prompt_policy"
+    )
