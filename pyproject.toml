@@ -6,14 +6,25 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "treepo"
 version = "0.2.0"
-description = "treepo: composable tree operators and local-law certificates for C-TreePO"
+description = "Composable tree operators, structure-aware chunking, local-law auditing, and design-based inference for C-TreePO"
 readme = "README.md"
 # LicenseRef- prefix (PEP 639) for custom non-SPDX licenses like PolyForm-NC.
 license = "LicenseRef-PolyForm-Noncommercial-2.0.0-pre.2"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{name = "Mitchell Linegar"}]
-keywords = ["treepo", "ctreepo", "local-law"]
+keywords = [
+  "treepo",
+  "ctreepo",
+  "local-law",
+  "chunking",
+  "audit",
+  "dsl",
+  "ppi",
+  "llm",
+  "text-as-data",
+  "political-science",
+]
 classifiers = [
   # License classifier removed per PEP 639 — license expression above
   # (LicenseRef-PolyForm-Noncommercial-2.0.0-pre.2) is the canonical signal.
@@ -24,6 +35,8 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+  "Topic :: Text Processing :: Linguistic",
 ]
 # Core stays slim (the law/objective/schedule/tree surface needs only
 # numpy). Neural-operator, LDA, and HF-dataset stacks are extras; every
@@ -35,6 +48,7 @@ dependencies = [
 
 [project.urls]
 Repository = "https://github.com/mlinegar/treepo"
+Documentation = "https://github.com/mlinegar/treepo/blob/main/docs/tutorials.md"
 Issues = "https://github.com/mlinegar/treepo/issues"
 
 [project.optional-dependencies]

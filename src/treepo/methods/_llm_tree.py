@@ -20,18 +20,17 @@ Key guarantees:
 
 from __future__ import annotations
 
+import json
+import math
+import queue
+import re
+import threading
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
-import json
-import math
 from pathlib import Path
-import queue
-import re
-import threading
-import time
 from typing import Any
 
 from treepo.common import jsonable, stable_digest

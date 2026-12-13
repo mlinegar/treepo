@@ -330,6 +330,7 @@ Before handing work back:
 ## Existing Docs
 
 - `README.md`: user-facing overview and quick start.
+- `docs/tutorials.md`: progressive runnable tutorials (`examples/tutorials/`).
 - `docs/architecture.md`: layer and experiment-contract overview.
 - `docs/boundary.md`: package inclusion/exclusion policy and extras.
 - `docs/chunking.md`: structure-aware lossless chunking and `TreeRecord` bridging (`treepo.chunking`).

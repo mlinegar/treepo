@@ -26,10 +26,10 @@ compression-tree predictions with held-out probability samples of gold labels:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import warnings
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 

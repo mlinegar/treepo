@@ -220,9 +220,26 @@ The one compiled `g` receives both role-tagged leaf and merge examples and is
 reused at every call in `reduce_g`. Generic `family="llm"` executes fixed
 pure-LLM C-Trees and direct scoring without optimizing `g`.
 
-## Examples
+## Examples & Tutorials
 
-For long-document language tasks, start with the LLM families. `family="llm"`
+For a progressive, zero-setup walkthrough of structure-aware chunking, pure-LLM
+C-Trees, Audit 1 call auditing, Audit 2 design-based inference, and shared
+multi-dimension trees, run the tutorial suite in `examples/tutorials/` (each
+script finishes in under 3 seconds offline and accepts `--api-base` for live
+vLLM / SGLang serving):
+
+```bash
+uv run python examples/tutorials/01_chunking_and_ctrees.py
+uv run python examples/tutorials/02_pure_llm_ctree_and_diagnostics.py
+uv run python examples/tutorials/03_call_auditing_and_ucls.py
+uv run python examples/tutorials/04_design_based_inference_dsl.py
+uv run python examples/tutorials/05_multi_dimension_amortized_filing.py
+```
+
+See [`docs/tutorials.md`](docs/tutorials.md) for walkthroughs and expected
+outputs.
+
+For method-level adapter fixtures, start with the LLM families. `family="llm"`
 can call an OpenAI-compatible endpoint directly from `api_base`, or accept an
 injected `predict_fn`. `family="dspy"` is the optimizer-backed prompt-program
 route for one joint vector ``f`` and one shared ``g``. These local examples exercise the
@@ -378,7 +395,8 @@ local-law certificates, visualization, and neural operators (`fno`, `tfno`,
   `treepo.methods.families.register_family(...)` or provide an LLM/DSPy
   callable through `backend_config`.
 
-For details, see [`docs/architecture.md`](docs/architecture.md),
+For details, see [`docs/tutorials.md`](docs/tutorials.md),
+[`docs/architecture.md`](docs/architecture.md),
 [`docs/chunking.md`](docs/chunking.md),
 [`docs/audit_and_dsl.md`](docs/audit_and_dsl.md),
 [`docs/tree_and_sampling.md`](docs/tree_and_sampling.md),

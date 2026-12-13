@@ -52,5 +52,19 @@ jobs:
       - name: Release gate
         run: uv run python -m treepo.release
 
+      - name: Tutorial smoke tests
+        run: uv run pytest -q tests/test_tutorials_smoke.py
+
+      - name: Lint core modules and tutorials
+        run: >-
+          uv run ruff check
+          src/treepo/chunking.py
+          src/treepo/audit.py
+          src/treepo/dsl.py
+          src/treepo/_math_stats.py
+          src/treepo/methods/_llm_tree.py
+          examples/tutorials
+          tests/test_tutorials_smoke.py
+
       - name: Build wheel and sdist
         run: uv build --wheel --sdist --out-dir /tmp/treepo_release_artifacts

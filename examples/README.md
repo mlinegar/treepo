@@ -1,7 +1,39 @@
 # treepo Examples
 
-Examples are small source-tree fixtures that run from a repo checkout. Each
-`examples/methods/run_*.py` file is a self-contained walkthrough: it uses
+Examples are small source-tree walkthroughs and fixtures that run from a repo
+checkout.
+
+## Tutorials & Worked Applications (Start Here)
+
+For a progressive, end-to-end introduction to `treepo` (structure-aware
+chunking, pure-LLM C-Trees, Audit 1 call auditing, Audit 2 design-based
+inference, and amortized multi-dimension trees), start with
+`examples/tutorials/`. Every tutorial runs out of the box in under 3 seconds
+with zero GPU or API credentials, and LLM tutorials accept `--api-base` and
+`--model` to target live vLLM, SGLang, or OpenAI-compatible `/v1` servers:
+
+```bash
+uv run python examples/tutorials/01_chunking_and_ctrees.py
+uv run python examples/tutorials/02_pure_llm_ctree_and_diagnostics.py
+uv run python examples/tutorials/03_call_auditing_and_ucls.py
+uv run python examples/tutorials/04_design_based_inference_dsl.py
+uv run python examples/tutorials/05_multi_dimension_amortized_filing.py
+```
+
+Smoke-test the complete tutorial suite with:
+
+```bash
+uv run pytest -q tests/test_tutorials_smoke.py
+```
+
+See [`../docs/tutorials.md`](../docs/tutorials.md) for detailed walkthroughs,
+live-server flags, and expected outputs.
+
+---
+
+## Method Walkthroughs
+
+Each `examples/methods/run_*.py` file is a self-contained walkthrough: it uses
 package fixtures plus local helpers in `examples/methods/example_setup/`, and
 when needed loads the paired TOML config in the same directory.
 

@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+message: >-
+  If you use treepo in academic work, please cite the software package and the
+  accompanying C-TreePO measurement and local-law auditing paper.
+title: "treepo: Composable Tree Operators, Local-Law Auditing, and Design-Based Inference"
+type: software
+version: "0.2.0"
+date-released: "2026-12-13"
+authors:
+  - family-names: Linegar
+    given-names: Mitchell
+repository-code: "https://github.com/mlinegar/treepo"
+url: "https://github.com/mlinegar/treepo"
+license-url: "https://polyformproject.org/licenses/noncommercial/2.0.0-pre.2"
+abstract: >-
+  treepo is a lightweight scientific Python package for structure-aware lossless
+  document partitioning, pure-LLM and neural-operator compression trees
+  (C-Trees), call-level local-law auditing (Audit 1 first-exit risk accounting,
+  Horvitz-Thompson failure totals, finite-sample upper confidence limits, and
+  label-free cross-tree disagreement bounds), and finite-population design-based
+  statistical inference (Audit 2 generalized difference / DSL, cross-fit PPI++,
+  disagreement-stratified allocation, and moment-equation OLS with exact
+  Frisch-Waugh-Lovell fixed effects and cluster-robust standard errors).
+keywords:
+  - treepo
+  - ctreepo
+  - compression-trees
+  - local-law
+  - chunking
+  - auditing
+  - design-based-inference
+  - dsl
+  - ppi
+  - text-as-data
+  - political-science
+preferred-citation:
+  type: software
+  title: "treepo: Composable Tree Operators, Local-Law Auditing, and Design-Based Inference"
+  version: "0.2.0"
+  year: 2026
+  authors:
+    - family-names: Linegar
+      given-names: Mitchell
+  repository-code: "https://github.com/mlinegar/treepo"

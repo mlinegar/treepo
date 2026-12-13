@@ -15,16 +15,15 @@ blobs).
 from __future__ import annotations
 
 import bisect
+import math
+import re
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import IntEnum
-import math
-import re
 from typing import Any, Callable, Mapping, Sequence
-import zlib
 
 import numpy as np
-
 
 # ---------------------------------------------------------------------------
 # Public data structures
@@ -2277,15 +2276,15 @@ def _compute_cohesion_penalties(
     for g in range(n_gaps):
         s_g = float(sim[g])
         lp = s_g
-        l = g
-        while l > 0 and float(sim[l - 1]) >= lp:
-            l -= 1
-            lp = float(sim[l])
+        left_pos = g
+        while left_pos > 0 and float(sim[left_pos - 1]) >= lp:
+            left_pos -= 1
+            lp = float(sim[left_pos])
         rp = s_g
-        r = g
-        while r < n_gaps - 1 and float(sim[r + 1]) >= rp:
-            r += 1
-            rp = float(sim[r])
+        right_pos = g
+        while right_pos < n_gaps - 1 and float(sim[right_pos + 1]) >= rp:
+            right_pos += 1
+            rp = float(sim[right_pos])
         depth[g] = (lp - s_g) + (rp - s_g)
 
     max_depth = float(depth.max()) if n_gaps > 0 else 0.0
