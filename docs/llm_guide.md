@@ -84,7 +84,7 @@ result = treepo.fit(
 
 The path is:
 
-1. `treepo.fit(...)` normalizes a mapping and constructs `treepo.methods.contracts.CTreePOLearningSpec.from_mapping(spec)` directly (`treepo.predict(...)` wraps `fit(...)` + `align_model_artifacts(...)` with `max_iterations=0` and strips training-only supervision keys).
+1. `treepo.fit(...)` (`src/treepo/learning.py`) merges keyword overrides into the mapping, defaults `backend_config["output_dir"]` to `outputs/treepo_fit`, and constructs `treepo.methods.contracts.CTreePOLearningSpec.from_mapping(spec)` (`treepo.predict(...)` wraps `fit(...)` + `align_model_artifacts(...)` with `max_iterations=0` and strips training-only supervision keys).
 2. `treepo.methods.families.resolve_family(...)` builds a `FamilyRuntime`, unless `backend_config["family_runtime"]` injects one for tests or downstream adapters.
 3. `treepo.methods._grid_axes.apply_grid_axes(...)` pins the `doc_gold_n` document subset and resolves the `local_label_mix` node-label source (`none` | `gold_fraction` | `llm_distilled` | `pre_attached`) before training (see `docs/training_defaults.md` for the axis surface and defaults).
 4. `treepo.methods.runtime.run_alternating_family(...)` executes the declared
@@ -97,7 +97,7 @@ The path is:
 5. `treepo.methods._fit_result.build_result(...)` writes manifests, `results.json`, prediction rows, `tree_traces/`, `audit_records/`, `llm_telemetry`, preference exports, statistics, evidence, and the persisted `grid_axes` provenance (pinned selected doc ids / node units, mix, seed), and exposes `FitResult.scores`.
 
 If `oracle_targets` is present, its ordered records define the names and
-oracle provenance of one dense joint target vector. Steps 2--6 still run once:
+oracle provenance of one dense joint target vector. Steps 2--5 still run once:
 the fit uses shared train/evaluation trees, one state space, one declared `g`,
 and one joint vector readout `f`. The operator is learned only when the cell
 executes a `g` update. Topology is recorded independently:
@@ -154,10 +154,11 @@ an equal/no-op artifact does not become evidence of learned composition.
 The provider-neutral language families have distinct capabilities. `llm`
 executes direct scoring (`g_mode="identity"`) and fixed pure-LLM C-Tree
 operators (`prompted_ctree_g_artifact`, `exact_additive_merge_g_artifact`,
-`chunk_and_average_no_merge_g_artifact`) via `methods/_llm_tree.py` with
+`chunk_and_average_no_merge_g_artifact` on `treepo.llm`) via `methods/_llm_tree.py` with
 `RolePromptPolicy`, lossless `no_mention_sentinel` merge bypass,
 `META_REFUSAL_RE` guard, explicit `truncation_policy`, multi-target `K>1`
-(`root_target_partial`, `f_readout_mode="per_target_section"`), and DAG
+(`root_target_partial`, `f_readout_mode="per_target_section"`), quantile
+C-Tree summary calibration (`f_mode="trained"`), and DAG
 concurrency; it does not optimize `g`, and an artifact-only `train_g(...)`
 call is not an update. `dspy` is optimizer-backed: it learns joint `f` (or
 holds `f_mode="frozen"`) and compiles one shared `g` program from role-tagged

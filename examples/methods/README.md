@@ -223,9 +223,11 @@ illustrative, and a publication run supplies the task's finite-sample bound.
 choices live in `backend_config`; for example, `family = "neural_operator"`
 uses `operator_kind = "fno"` for the FNO route. The built-in families are
 `oracle`, `learnable_constant`, `classical_sketch`, `neural_operator`, `fno`,
-`llm`, and `dspy`. Both language families are provider-neutral: `api_base`
-targets OpenAI-compatible servers. Generic `llm` uses `predict_fn`/`program` for
-inference and does not optimize `g`. DSPy is optimizer-backed and accepts
-`lm_config`, optional `f_program` (legacy `dspy_program`), and one shared
-`g_program`; a learned claim still requires a realized update in the result.
-Local-law penalties are objective terms.
+`sklearn_lda`, `llm`, and `dspy`. Both language families are provider-neutral:
+`api_base` targets OpenAI-compatible servers. Generic `llm` uses
+`predict_fn`/`program` or `api_base` for direct scoring, fixed pure-LLM C-Tree
+execution, and zero-DSPy quantile-stratified C-Tree summary calibration
+(`f_mode="trained"`), without optimizing `g`. DSPy is optimizer-backed and
+accepts `lm_config`, optional `f_program` (legacy `dspy_program`), and one
+shared `g_program`; a learned claim still requires a realized update in the
+result. Local-law penalties are objective terms.

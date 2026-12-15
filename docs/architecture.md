@@ -80,8 +80,8 @@ transport, and document-mean sum-L1 evaluation. Width one is projected to
 legacy scalar reporting fields only after the named-vector computation.
 
 Eight families are built in: `oracle`, `learnable_constant`,
-`classical_sketch`, `sklearn_lda`, `neural_operator`, `fno`, `llm`, and `dspy`.
-Downstream packages register additional runtimes with
+`classical_sketch`, `sklearn_lda` (behind the `lda` extra), `neural_operator`,
+`fno`, `llm`, and `dspy`. Downstream packages register additional runtimes with
 `treepo.methods.families.register_family(...)` against the `FamilyRuntime`
 protocol in `treepo.methods.contracts`. Wrappers own the training loop and
 call `module.train()` / `module.eval()` internally, so every family presents

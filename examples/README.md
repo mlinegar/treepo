@@ -1,16 +1,22 @@
 # treepo Examples
 
-Examples are small source-tree walkthroughs and fixtures that run from a repo
-checkout.
+Start with [`quickstart.py`](quickstart.py). It builds C1/C2/C3 audit rows
+for a lossy toy summarizer, draws a 20% node audit, and compares the
+design-based violation-rate estimates with the true rates. It needs only the
+core install:
 
-## Tutorials & Worked Applications (Start Here)
+```bash
+uv run --no-dev python examples/quickstart.py
+```
+
+## Tutorials & Worked Applications
 
 For a progressive, end-to-end introduction to `treepo` (structure-aware
 chunking, pure-LLM C-Trees, Audit 1 call auditing, Audit 2 design-based
-inference, and amortized multi-dimension trees), start with
-`examples/tutorials/`. Every tutorial runs out of the box in under 3 seconds
-with zero GPU or API credentials, and LLM tutorials accept `--api-base` and
-`--model` to target live vLLM, SGLang, or OpenAI-compatible `/v1` servers:
+inference, and amortized multi-dimension trees), run `examples/tutorials/`.
+Every tutorial runs out of the box in under 3 seconds with zero GPU or API
+credentials, and LLM tutorials accept `--api-base` and `--model` to target live
+vLLM, SGLang, or OpenAI-compatible `/v1` servers:
 
 ```bash
 uv run python examples/tutorials/01_chunking_and_ctrees.py
@@ -20,12 +26,7 @@ uv run python examples/tutorials/04_design_based_inference_dsl.py
 uv run python examples/tutorials/05_multi_dimension_amortized_filing.py
 ```
 
-Smoke-test the complete tutorial suite with:
-
-```bash
-uv run pytest -q tests/test_tutorials_smoke.py
-```
-
+Smoke-test the complete tutorial suite with `uv run pytest -q tests/test_tutorials_smoke.py`.
 See [`../docs/tutorials.md`](../docs/tutorials.md) for detailed walkthroughs,
 live-server flags, and expected outputs.
 
@@ -33,7 +34,8 @@ live-server flags, and expected outputs.
 
 ## Method Walkthroughs
 
-Each `examples/methods/run_*.py` file is a self-contained walkthrough: it uses
+Examples are small source-tree fixtures that run from a repo checkout. Each
+`examples/methods/run_*.py` file is a self-contained walkthrough: it uses
 package fixtures plus local helpers in `examples/methods/example_setup/`, and
 when needed loads the paired TOML config in the same directory.
 
@@ -88,6 +90,19 @@ Run any method example with:
 ```bash
 uv run python examples/methods/run_NAME.py --output-dir outputs/NAME
 ```
+
+The exception is `run_tree_visualization.py`, which takes no arguments and
+always writes to `outputs/tree_visualization/`. `uv run` installs the dev
+group, which includes every extra. With a slimmer install, the examples need
+these extras:
+
+| Examples | Extra |
+|---|---|
+| `quickstart.py`, `run_local_law_certificate.py`, `run_llm_backends.py`, `run_preference_optimizer_views.py`, `run_finetune_views.py`, `run_manifesto_*.py` | core |
+| `run_fno_markov.py`, `run_neural_operator_markov_*.py`, `run_tree_visualization.py` | `torch` |
+| `run_neural_operator_lda*.py` | `torch` and `lda` |
+| `run_hll_sketch.py` | `sketches` |
+| `treepo-bench run ...` with YAML configs | `bench` |
 
 For the LLM backend adapter shapes:
 

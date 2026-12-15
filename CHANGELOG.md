@@ -1,6 +1,10 @@
 # Changelog
 
-## v0.2.0 — 2026-12-15
+## Unreleased — on `main` since the v0.2.0 tag
+
+The package version reads 0.2.0 ahead of the next tagged cut. Additions since
+the v0.2.0 tag combine supervision-grid support, core-light chunking, Audit 1 &
+Audit 2 statistical inference, pure-LLM C-Trees, and MIT release packaging:
 
 - **Core-light structure-aware chunking (`treepo.chunking`):** added
   `chunk_document`, `chunk_documents_batch`, `chunk_to_tree_record`,
@@ -10,7 +14,7 @@
   `structure_aligned`, `lexical_cohesion`), exact char-for-char lossless
   reconstruction when `overlap == 0`, `atomic_spans`, and single-pass duck-typed
   Hugging Face Rust / `tiktoken` offset indexing with zero heavy top-level
-  imports (`docs/chunking.md`).
+  imports ([`docs/chunking.md`](docs/chunking.md)).
 - **Core-light Audit 1 & Audit 2 statistical inference (`treepo.audit`,
   `treepo.dsl`, `treepo._math_stats`):**
   - `treepo.audit`: exact pathwise first-exit indicators
@@ -30,7 +34,7 @@
     `dsl_ols_regression` (Case A/B/Both, exact FWL fixed-effect $U$-statistic
     via `fe_groups`, `non_psd_fallback="shrink_to_gold"`, and cluster-robust
     sandwich SEs via `clusters=`), `dsl_iv_2sls`, `gold_sample_size`, and
-    `dsl_ppipp_estimate`.
+    `dsl_ppipp_estimate` ([`docs/audit_and_dsl.md`](docs/audit_and_dsl.md)).
   - `treepo._math_stats`: zero-SciPy exact Normal, Beta, and Student-t quantiles
     accelerated with Acklam + Halley, AS109 + Halley, Cornish--Fisher warm
     starts, and bounded `@lru_cache`.
@@ -53,31 +57,66 @@
     `root_target_partial` / `node_target_partial`, label-only `g` training,
     thread-safe `dspy.context(lm=lm)`, and multi-port `api_bases` +
     `default_extra_body` + `ChatCompletionResult` on `OpenAICompatibleChatClient`.
-- **Canonical schedules, bundles, and families:**
-  - Unified binary merge topology under `treepo.schedule` and
-    `treepo.tree.build_balanced_tree_record` (exact `2L - 1` nodes, odd-carry
-    without fake unary nodes).
-  - Added `treepo.bundles.register_bundle_reader`, `record_from_tree_row`,
-    `leaf_rollup_report`, and the `official_v4` CMP code-convention refusal gate.
-  - Added `sklearn_lda` as the 8th built-in family, split optional stacks
-    into 9 extras (`torch`, `lda`, `hf`, `bench`, `sketches`, `llm`,
-    `tokenizers`, `dspy`, `all`) over a slim `numpy`-only base install, added
-    PEP 561 `py.typed` typing marker, and adopted the MIT license.
-- **Algorithmic hot-path optimizations:** replaced 80/96-step quantile bisection
-  in `_math_stats`, replaced $O(m_g^2)$ FWL pairwise matrices with exact
-  $O(n k^2)$ algebraic identities in `dsl.py`, replaced 64-step bisection in
-  `wsr_betting_ucl` with Brent's method + unique-value compression, replaced
-  `json.dumps`/`json.loads` in `validate_json_object` and `typing.Mapping` in
-  `common.jsonable`, switched `execute_llm_trees` from `wait(FIRST_COMPLETED)`
-  to `queue.SimpleQueue`, fused `audit_local_laws` into a single pass, and
-  eliminated $O(N^2)$ scans in `tree.py` and `viz.py`.
-- Every representation executes `f(reduce_g(T))`; `full_doc_direct`
-  materializes the package-owned identity equation `g(x)=x` instead of
-  bypassing `g`.
-- Added `treepo.align_model_artifacts(...)` and
-  `treepo.fit(..., artifact_source=...)` for evaluation-only, zero-update
-  views that reuse exact source artifacts. Results, manifests, evidence, and
-  grid reports expose a validated `model_artifact_contract`.
+- **Supervision grids, Semantic Forests, and bundle contracts:**
+  - Supervision-grid axes as spec fields: `doc_gold_n` (nested, pinned
+    per-seed document subsets), `local_label_mix` (`none` / `gold_fraction` /
+    `llm_distilled` / `pre_attached`), and `seed`, plus a grid-cell expander
+    (`treepo.methods._grid_axes`).
+  - Labeled-bundle loader (`treepo.bundles.load_labeled_tree_bundle`,
+    `register_bundle_reader`, `record_from_tree_row`, `leaf_rollup_report`,
+    and the `official_v4` CMP code-convention refusal gate;
+    [`docs/bundle_contract.md`](docs/bundle_contract.md)).
+  - Per-node supervision through `fit()`, distillation lane (`treepo.distilled`),
+    per-cell `results.json` ([`docs/results_schema.md`](docs/results_schema.md)),
+    `treepo.align_model_artifacts(...)`, and FNO micro-batch / eval chunking.
+- **Packaging, tutorials, and licensing:**
+  - Added `examples/quickstart.py` and five runnable tutorials under
+    `examples/tutorials/` ([`docs/tutorials.md`](docs/tutorials.md)),
+    `CITATION.cff`, PEP 561 `py.typed`, `treepo[tokenizers]` and `treepo[dspy]`
+    extras, isolated slim-wheel CI checks, OIDC Trusted Publishing workflow
+    (`.github/workflows/publish.yml`), and switched the package license to MIT.
+
+## v0.2.0 — unified `fit()` surface
+
+Added:
+
+- Executed objectives: `fit()` resolves the `ObjectiveSpec` once and hands it
+  to the family through `configure_objective`. The neural-operator families
+  train on the convex root + local-law objective; a family that cannot execute
+  a law-bearing objective raises instead of recording it as provenance only.
+- `treepo.schedule`: one canonical definition of merge order, children,
+  depths, and folds, shared by every family.
+- Warmstart: neural-operator artifacts save their weights (`weights_path`),
+  and passing them back through `initial_artifacts` resumes the trained model.
+- Local-law audit rows from every built-in family, with law auditing on by
+  default for the `llm` and `dspy` routes. Law kinds accept the paper, Lean
+  numbering, and Lean channel spellings from one alias table.
+- `sklearn_lda` family.
+- `treepo.identification`: additive root-sensitivity and information weights
+  for partially observed trees.
+- Two-channel error certificates
+  (`treepo.certificate.build_two_channel_error_certificate`,
+  `treepo.local_law.triangle_local_law_residual_from_audit`) with
+  common-mechanism and conditional-average envelope adapters; see
+  [`docs/evidence.md`](docs/evidence.md).
+- LLM client: `OpenAICompatibleChatClient` and `build_chat_client`. The `llm`
+  family calls OpenAI-compatible `/v1` servers (vLLM, SGLang, hosted APIs)
+  directly or uses an injected `predict_fn`; `dspy` takes the same server
+  settings. Example: `examples/methods/run_llm_backends.py`.
+- [`docs/preference_data.md`](docs/preference_data.md) documents the
+  `PreferenceDataset` boundary.
+
+Changed:
+
+- The core install is numpy-only. `torch`/`neuraloperator`,
+  `scikit-learn`/`scipy`, and `datasets` move to the `torch`, `lda`, and `hf`
+  extras (all included in `all`); a missing extra fails at first use and names
+  the extra.
+- `fit()` trains by default (one `f` pass and one `g` pass); pass
+  `axis={"max_iterations": 0}` for an evaluation-only run.
+- Without an `output_dir`, `treepo.methods.learning.fit()` now writes to
+  `outputs/treepo_fit`, matching `treepo.fit()`, instead of a temporary
+  directory.
 
 ## v0.1.1 — first release
 
