@@ -50,6 +50,7 @@ from treepo.methods._llm_tree import (
     fixed_llm_operator_name,
     has_any_section_header,
     invoke_chat_with_refusal_guard,
+    is_context_overflow_exception,
     is_no_mention,
     normalize_truncation_policy,
     parse_delta_mass_json,
@@ -123,6 +124,10 @@ class PromptedLLMFamilyConfig:
     role_prompt_policy: Mapping[str, Any] | RolePromptPolicy | None = None
     trace_checkpoint_path: str | None = None
     compress_traces: bool = False
+    # Lightweight zero-DSPy small-data exemplar calibration defaults
+    max_supervised_examples: int | None = 8
+    max_supervised_example_chars: int | None = 1600
+    summarize_supervised_examples: bool = True
     # Objective / local-law weights (configured by configure_objective)
     root_weight: float = 1.0
     leaf_weight: float = 1.0
@@ -241,8 +246,54 @@ class PromptedLLMFamily:
         output_dir: Path,
         iteration: int,
     ) -> Mapping[str, Any]:
-        del f_init, g, output_dir
-        artifact = self._artifact(kind="f", iteration=iteration, traces=traces)
+        del f_init, output_dir
+        selected = _select_quantile_traces(
+            traces, max_examples=self.config.max_supervised_examples
+        )
+        exemplar_traces: Sequence[Any] = selected
+        train_f_usage: dict[str, int] | None = None
+        if (
+            selected
+            and bool(self.config.summarize_supervised_examples)
+            and fixed_llm_operator_name(g) == FIXED_OPERATOR_PROMPTED_CTREE
+            and (self._chat_client is not None or self.predict_fn is not None)
+        ):
+            exec_traces = self._execute_eval_trees(
+                selected, f=None, g=g, skip_readout=True
+            )
+            summarized: list[Any] = []
+            ptok = 0
+            ctok = 0
+            ttok = 0
+            for orig, ex in zip(selected, exec_traces):
+                ptok += int(ex.doc_prompt_tokens)
+                ctok += int(ex.doc_completion_tokens)
+                ttok += int(ex.doc_total_tokens)
+                root_sum = str(ex.root_summary or "").strip()
+                if root_sum:
+                    summarized.append(
+                        _SummarizedExemplarView(orig, summary_text=root_sum)
+                    )
+                else:
+                    summarized.append(orig)
+            exemplar_traces = summarized
+            train_f_usage = {
+                "prompt_tokens": ptok,
+                "completion_tokens": ctok,
+                "total_tokens": ttok,
+                "n_summarized_exemplars": len(exec_traces),
+            }
+        artifact = dict(
+            self._artifact(
+                kind="f",
+                iteration=iteration,
+                traces=exemplar_traces,
+                g=g,
+                n_train_total=len(list(traces or ())),
+            )
+        )
+        if train_f_usage is not None:
+            artifact["train_f_token_usage"] = train_f_usage
         self._last_f = artifact
         return artifact
 
@@ -457,6 +508,7 @@ class PromptedLLMFamily:
         *,
         f: Any,
         g: Any,
+        skip_readout: bool = False,
     ) -> list[TreeExecutionTrace]:
         op = fixed_llm_operator_name(g)
         if op == FIXED_OPERATOR_CHUNK_AND_AVERAGE:
@@ -490,6 +542,9 @@ class PromptedLLMFamily:
                 "prompt_template": str(self.config.prompt_template),
                 "per_target_system_prompts": dict(self.config.per_target_system_prompts or {}),
                 "per_target_prompt_templates": dict(self.config.per_target_prompt_templates or {}),
+                "f_supervised_examples": _artifact_examples(f),
+                "f_per_target_examples": _artifact_per_target_examples(f),
+                "g_supervised_examples": _artifact_examples(g),
                 "role_prompt_policy": asdict(policy),
                 "temperature": float(self.config.temperature),
                 "max_tokens": int(self.config.max_tokens),
@@ -552,30 +607,55 @@ class PromptedLLMFamily:
                     total_chunks=node.total_chunks,
                     sentinel=sentinel,
                 )
-            return invoke_chat_with_refusal_guard(
-                messages,
-                chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
-                refusal_pattern=self.config.meta_refusal_pattern,
-                enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
-                max_refusal_retries=int(self.config.max_refusal_retries),
-                correction_prompt=policy.refusal_correction_prompt,
-                on_refusal_retry=self._on_refusal_retry,
-            )
+            try:
+                return invoke_chat_with_refusal_guard(
+                    messages,
+                    chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
+                    refusal_pattern=self.config.meta_refusal_pattern,
+                    enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
+                    max_refusal_retries=int(self.config.max_refusal_retries),
+                    correction_prompt=policy.refusal_correction_prompt,
+                    on_refusal_retry=self._on_refusal_retry,
+                )
+            except Exception as exc:
+                if trunc_policy == "skip_overflow" and is_context_overflow_exception(exc):
+                    return CallExecutionOutcome(
+                        text="",
+                        status="context_overflow",
+                        error=str(exc),
+                    )
+                raise
 
         def merge_fn(_idx: int, _node: Any, left: str, right: str, _tree: Any) -> CallExecutionOutcome:
             if is_identity:
                 parts = [p for p in (left, right) if str(p or "").strip()]
                 return CallExecutionOutcome(text="\n".join(parts), bypass="identity_concat")
+            if not left.strip() or not right.strip():
+                if trunc_policy == "skip_overflow":
+                    return CallExecutionOutcome(
+                        text="",
+                        status="context_overflow",
+                        error="child_context_overflow_or_empty_state",
+                    )
             messages = policy.render_merge_messages(left, right, sentinel=sentinel)
-            return invoke_chat_with_refusal_guard(
-                messages,
-                chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
-                refusal_pattern=self.config.meta_refusal_pattern,
-                enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
-                max_refusal_retries=int(self.config.max_refusal_retries),
-                correction_prompt=policy.refusal_correction_prompt,
-                on_refusal_retry=self._on_refusal_retry,
-            )
+            try:
+                return invoke_chat_with_refusal_guard(
+                    messages,
+                    chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
+                    refusal_pattern=self.config.meta_refusal_pattern,
+                    enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
+                    max_refusal_retries=int(self.config.max_refusal_retries),
+                    correction_prompt=policy.refusal_correction_prompt,
+                    on_refusal_retry=self._on_refusal_retry,
+                )
+            except Exception as exc:
+                if trunc_policy == "skip_overflow" and is_context_overflow_exception(exc):
+                    return CallExecutionOutcome(
+                        text="",
+                        status="context_overflow",
+                        error=str(exc),
+                    )
+                raise
 
         def recompress_fn(
             _idx: int,
@@ -584,16 +664,31 @@ class PromptedLLMFamily:
             _round_idx: int,
             _tree: Any,
         ) -> CallExecutionOutcome:
+            if not summary.strip() and trunc_policy == "skip_overflow":
+                return CallExecutionOutcome(
+                    text="",
+                    status="context_overflow",
+                    error="child_context_overflow_or_empty_state",
+                )
             messages = policy.render_recompress_messages(summary, sentinel=sentinel)
-            return invoke_chat_with_refusal_guard(
-                messages,
-                chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
-                refusal_pattern=self.config.meta_refusal_pattern,
-                enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
-                max_refusal_retries=int(self.config.max_refusal_retries),
-                correction_prompt=policy.refusal_correction_prompt,
-                on_refusal_retry=self._on_refusal_retry,
-            )
+            try:
+                return invoke_chat_with_refusal_guard(
+                    messages,
+                    chat_call=lambda msgs: self._invoke_chat(msgs, max_tokens=max_comp),
+                    refusal_pattern=self.config.meta_refusal_pattern,
+                    enable_refusal_guard=bool(self.config.enable_meta_refusal_guard),
+                    max_refusal_retries=int(self.config.max_refusal_retries),
+                    correction_prompt=policy.refusal_correction_prompt,
+                    on_refusal_retry=self._on_refusal_retry,
+                )
+            except Exception as exc:
+                if trunc_policy == "skip_overflow" and is_context_overflow_exception(exc):
+                    return CallExecutionOutcome(
+                        text="",
+                        status="context_overflow",
+                        error=str(exc),
+                    )
+                raise
 
         def readout_fn(
             _idx: int,
@@ -601,6 +696,11 @@ class PromptedLLMFamily:
             root_state: str,
             _nodes: Sequence[NodeCallTrace],
         ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
+            if any(n.status == "context_overflow" for n in _nodes):
+                err = next((n.error for n in _nodes if n.error), "context_window_exceeded")
+                return None, [], "context_overflow", err
+            if skip_readout:
+                return None, [], "ok", None
             return self._score_state_with_f(
                 root_state,
                 tree=tree,
@@ -622,7 +722,7 @@ class PromptedLLMFamily:
             no_mention_sentinel=sentinel if not is_identity else None,
             section_headers=section_headers,
             token_count_fn=self._token_count_fn,
-            trace_checkpoint_path=self.config.trace_checkpoint_path,
+            trace_checkpoint_path=None if skip_readout else self.config.trace_checkpoint_path,
             config_digest=cfg_digest,
             preflight_doc_fn=preflight_doc,
         )
@@ -713,7 +813,16 @@ class PromptedLLMFamily:
                     ),
                 },
             ]
-            res = self._invoke_chat(messages, max_tokens=max_comp)
+            try:
+                res = self._invoke_chat(messages, max_tokens=max_comp)
+            except Exception as exc:
+                if trunc_policy == "skip_overflow" and is_context_overflow_exception(exc):
+                    return CallExecutionOutcome(
+                        text="",
+                        status="context_overflow",
+                        error=str(exc),
+                    )
+                raise
             parsed = parse_delta_mass_json(res.text)
             if parsed is None:
                 return CallExecutionOutcome(
@@ -1075,12 +1184,28 @@ class PromptedLLMFamily:
                 return None, [], "context_overflow", "input exceeds max_context_tokens"
 
         proxy = _TextOnlyTree(prepared_state, metadata=getattr(tree, "metadata", None))
-        prompt = self.render_prompt(proxy, f=f, g=g, allow_legacy_slice=False)
+        try:
+            prompt = self.render_prompt(proxy, f=f, g=g, allow_legacy_slice=False)
+        except ValueError as exc:
+            if (
+                self._effective_truncation_policy() == "skip_overflow"
+                and "max_context_tokens" in str(exc)
+            ):
+                return None, [], "context_overflow", str(exc)
+            raise
         messages = [
             {"role": "system", "content": str(self.config.system_prompt)},
             {"role": "user", "content": prompt},
         ]
-        res = self._invoke_chat(messages, max_tokens=int(self.config.max_tokens))
+        try:
+            res = self._invoke_chat(messages, max_tokens=int(self.config.max_tokens))
+        except Exception as exc:
+            if (
+                self._effective_truncation_policy() == "skip_overflow"
+                and is_context_overflow_exception(exc)
+            ):
+                return None, [], "context_overflow", str(exc)
+            raise
         parsed = self._parse_prediction(res.text)
         call_meta = {
             "target": "joint" if names else "scalar",
@@ -1108,7 +1233,10 @@ class PromptedLLMFamily:
     ) -> tuple[Any, list[dict[str, Any]], str, str | None]:
         """Run K targeted scalar scoring calls on extracted sections of ONE shared root state."""
 
-        del f, g
+        f_examples = _artifact_examples(f)
+        f_per_target = _artifact_per_target_examples(f)
+        g_examples = _artifact_examples(g)
+        sup_examples = "\n".join(x for x in (f_examples, g_examples) if x).strip()
         names = self._target_names()
         all_headers = tuple(
             policy.section_headers
@@ -1212,13 +1340,17 @@ class PromptedLLMFamily:
                 self.config.per_target_prompt_templates.get(target_name)
                 or self.config.prompt_template
             )
+            target_f_examples = f_per_target.get(target_name, f_examples)
+            target_sup_examples = "\n".join(
+                x for x in (target_f_examples, g_examples) if x
+            ).strip()
             user_prompt = tmpl.format(
                 text=section_text,
                 target_name=target_name,
                 dimension=target_name,
-                supervised_examples="",
-                f_supervised_examples="",
-                g_supervised_examples="",
+                supervised_examples=target_sup_examples,
+                f_supervised_examples=target_f_examples,
+                g_supervised_examples=g_examples,
                 metadata_json=json.dumps(
                     dict(getattr(tree, "metadata", None) or {}),
                     sort_keys=True,
@@ -1229,7 +1361,15 @@ class PromptedLLMFamily:
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
             ]
-            res = self._invoke_chat(messages, max_tokens=int(self.config.max_tokens))
+            try:
+                res = self._invoke_chat(messages, max_tokens=int(self.config.max_tokens))
+            except Exception as exc:
+                if (
+                    self._effective_truncation_policy() == "skip_overflow"
+                    and is_context_overflow_exception(exc)
+                ):
+                    return None, call_records, "context_overflow", str(exc)
+                raise
             val = self._parse_scalar_prediction(res.text)
             if val is not None:
                 if self.config.target_min is not None and val < float(self.config.target_min):
@@ -1294,7 +1434,7 @@ class PromptedLLMFamily:
                 text,
                 truncation_policy=self._effective_truncation_policy(),
                 max_context_tokens=self.config.max_context_tokens,
-                max_completion_tokens=self._effective_max_completion_tokens(),
+                max_completion_tokens=int(self.config.max_tokens),
                 prompt_overhead_tokens=int(self.config.prompt_overhead_tokens),
                 max_input_chars=limit_chars,
                 token_count_fn=self._token_count_fn,
@@ -1339,8 +1479,41 @@ class PromptedLLMFamily:
             max_tokens=int(self.config.max_tokens),
         )
 
-    def _artifact(self, *, kind: str, iteration: int, traces: Sequence[Any]) -> Mapping[str, Any]:
-        examples = _render_supervised_examples(traces)
+    def _artifact(
+        self,
+        *,
+        kind: str,
+        iteration: int,
+        traces: Sequence[Any],
+        g: Any = None,
+        n_train_total: int | None = None,
+    ) -> Mapping[str, Any]:
+        examples = _render_supervised_examples(
+            traces,
+            max_examples=self.config.max_supervised_examples,
+            max_example_chars=self.config.max_supervised_example_chars,
+        )
+        per_target_examples: dict[str, str] = {}
+        names = self._target_names()
+        if kind == "f" and names and traces:
+            policy = self._resolve_role_prompt_policy(g)
+            all_headers = tuple(
+                policy.section_headers
+                or self.config.section_headers
+                or tuple(self.config.section_target_map.get(n, n.upper()) for n in names)
+            )
+            section_map = dict(policy.section_target_map or self.config.section_target_map or {})
+            sentinel = self._resolve_sentinel(g)
+            for tname in names:
+                per_target_examples[tname] = _render_per_target_supervised_examples(
+                    traces,
+                    target_name=tname,
+                    section_header=section_map.get(tname, tname.upper()),
+                    all_headers=all_headers,
+                    sentinel=sentinel,
+                    max_examples=self.config.max_supervised_examples,
+                    max_example_chars=self.config.max_supervised_example_chars,
+                )
         config_payload = asdict(self.config)
         if config_payload.get("api_key"):
             config_payload["api_key"] = "<redacted>"
@@ -1348,12 +1521,14 @@ class PromptedLLMFamily:
             "kind": f"treepo_llm_{kind}",
             "trained": str(kind),
             "iteration": int(iteration),
-            "n_train": int(len(traces)),
+            "n_train": int(len(traces) if n_train_total is None else n_train_total),
             "model": str(self.config.model),
             "has_predict_fn": self.predict_fn is not None or self._chat_client is not None,
             "supervised_examples": examples,
             "config": config_payload,
         }
+        if per_target_examples:
+            artifact["per_target_supervised_examples"] = per_target_examples
         if self._objective is not None:
             artifact["objective_executed"] = True
             artifact["objective"] = (
@@ -1947,21 +2122,182 @@ def _artifact_examples(artifact: Any) -> str:
     return ""
 
 
-def _render_supervised_examples(traces: Sequence[Any]) -> str:
-    rendered: list[str] = []
-    for idx, trace in enumerate(traces):
+def _artifact_per_target_examples(artifact: Any) -> dict[str, str]:
+    if isinstance(artifact, Mapping):
+        raw = artifact.get("per_target_supervised_examples")
+        if isinstance(raw, Mapping):
+            return {str(k): str(v or "") for k, v in raw.items()}
+    return {}
+
+
+class _SummarizedExemplarView:
+    """Thin view replacing raw ``text`` with a C-Tree root summary while keeping labels/metadata."""
+
+    def __init__(self, orig: Any, *, summary_text: str) -> None:
+        self._orig = orig
+        self.text = str(summary_text)
+        self.tree_id = getattr(orig, "tree_id", None)
+        self.doc_id = getattr(orig, "doc_id", None)
+        self.root_label = getattr(orig, "root_label", None)
+        meta = dict(getattr(orig, "metadata", None) or {})
+        meta.pop("text", None)
+        meta.pop("document", None)
+        meta.pop("content", None)
+        meta["summary"] = str(summary_text)
+        self.metadata = meta
+
+
+def _extract_trace_label(trace: Any, *, target_name: str | None = None) -> Any:
+    metadata = dict(getattr(trace, "metadata", None) or {})
+    if target_name is not None:
+        tvec = metadata.get("target_vector")
+        if isinstance(tvec, Mapping) and tvec.get(target_name) is not None:
+            return tvec.get(target_name)
+        rl = getattr(trace, "root_label", None)
+        if isinstance(rl, Mapping) and rl.get(target_name) is not None:
+            return rl.get(target_name)
+    label = metadata.get("oracle_target", metadata.get("teacher_score_native"))
+    if label is None:
+        label = getattr(trace, "root_label", None)
+    if label is None and isinstance(metadata.get("target_vector"), Mapping):
+        label = metadata.get("target_vector")
+    return label
+
+
+def _select_quantile_traces(
+    traces: Sequence[Any],
+    *,
+    max_examples: int | None,
+) -> list[Any]:
+    items = list(traces or ())
+    if max_examples is None or int(max_examples) <= 0 or len(items) <= int(max_examples):
+        return items
+    k = int(max_examples)
+
+    def _sort_key(pair: tuple[int, Any]) -> tuple[int, float, str]:
+        idx, trace = pair
         metadata = dict(getattr(trace, "metadata", None) or {})
-        label = metadata.get("oracle_target", metadata.get("teacher_score_native"))
+        label = _extract_trace_label(trace)
+        uid = str(
+            metadata.get("preference_unit_id")
+            or metadata.get("doc_id")
+            or metadata.get("tree_id")
+            or getattr(trace, "tree_id", None)
+            or idx
+        )
+        if isinstance(label, (int, float)) and not isinstance(label, bool) and math.isfinite(float(label)):
+            return (0, float(label), uid)
+        if isinstance(label, Mapping):
+            nums = [
+                float(v)
+                for v in label.values()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            ]
+            if nums:
+                return (0, sum(nums) / len(nums), uid)
+        return (1, 0.0, uid)
+
+    ordered = [pair[1] for pair in sorted(enumerate(items), key=_sort_key)]
+    if k == 1:
+        return [ordered[len(ordered) // 2]]
+    m = len(ordered)
+    chosen_indices: list[int] = []
+    seen: set[int] = set()
+    for pos in range(k):
+        cand = int(round(pos * (m - 1) / (k - 1)))
+        if cand not in seen:
+            seen.add(cand)
+            chosen_indices.append(cand)
+    return [ordered[i] for i in chosen_indices]
+
+
+def _render_supervised_examples(
+    traces: Sequence[Any],
+    *,
+    max_examples: int | None = None,
+    max_example_chars: int | None = None,
+) -> str:
+    selected = _select_quantile_traces(traces, max_examples=max_examples)
+    rendered: list[str] = []
+    char_cap = (
+        int(max_example_chars)
+        if max_example_chars is not None and int(max_example_chars) > 0
+        else None
+    )
+    for idx, trace in enumerate(selected):
+        metadata = dict(getattr(trace, "metadata", None) or {})
+        label = _extract_trace_label(trace)
         label_text = "unknown" if label is None else _compact_json(label)
         unit_id = (
             metadata.get("preference_unit_id")
             or metadata.get("doc_id")
             or metadata.get("tree_id")
+            or getattr(trace, "tree_id", None)
             or idx
         )
         unit_type = metadata.get("preference_unit_type") or "unit"
-        text = str(getattr(trace, "text", getattr(trace, "content", "")) or "")
+        text = str(_tree_text(trace) or "")
+        if char_cap is not None and len(text) > char_cap:
+            text = text[:char_cap].rstrip() + " ..."
         rendered.append(f"- {unit_type}:{unit_id}, target={label_text}, text={text}")
+    return "\n".join(rendered)
+
+
+def _render_per_target_supervised_examples(
+    traces: Sequence[Any],
+    *,
+    target_name: str,
+    section_header: str,
+    all_headers: Sequence[str],
+    sentinel: str | None,
+    max_examples: int | None = None,
+    max_example_chars: int | None = None,
+) -> str:
+    eligible: list[tuple[float, str, Any, str]] = []
+    for idx, trace in enumerate(traces or ()):
+        raw_lbl = _extract_trace_label(trace, target_name=target_name)
+        if not (isinstance(raw_lbl, (int, float)) and not isinstance(raw_lbl, bool) and math.isfinite(float(raw_lbl))):
+            continue
+        full_txt = str(_tree_text(trace) or "")
+        sec_txt = extract_section(full_txt, section_header, all_headers) if all_headers else ""
+        use_txt = sec_txt if sec_txt else full_txt
+        if not use_txt.strip() or (sentinel and is_no_mention(use_txt, sentinel)):
+            continue
+        metadata = dict(getattr(trace, "metadata", None) or {})
+        uid = str(
+            metadata.get("preference_unit_id")
+            or metadata.get("doc_id")
+            or metadata.get("tree_id")
+            or getattr(trace, "tree_id", None)
+            or idx
+        )
+        eligible.append((float(raw_lbl), uid, trace, use_txt))
+    eligible.sort(key=lambda row: (row[0], row[1]))
+    if max_examples is not None and int(max_examples) > 0 and len(eligible) > int(max_examples):
+        k = int(max_examples)
+        if k == 1:
+            eligible = [eligible[len(eligible) // 2]]
+        else:
+            m = len(eligible)
+            chosen: list[int] = []
+            seen: set[int] = set()
+            for pos in range(k):
+                cand = int(round(pos * (m - 1) / (k - 1)))
+                if cand not in seen:
+                    seen.add(cand)
+                    chosen.append(cand)
+            eligible = [eligible[i] for i in chosen]
+    char_cap = (
+        int(max_example_chars)
+        if max_example_chars is not None and int(max_example_chars) > 0
+        else None
+    )
+    rendered: list[str] = []
+    for val, uid, trace, txt in eligible:
+        metadata = dict(getattr(trace, "metadata", None) or {})
+        unit_type = metadata.get("preference_unit_type") or "unit"
+        out_txt = txt[:char_cap].rstrip() + " ..." if (char_cap is not None and len(txt) > char_cap) else txt
+        rendered.append(f"- {unit_type}:{uid}, target={_compact_json(val)}, text={out_txt}")
     return "\n".join(rendered)
 
 

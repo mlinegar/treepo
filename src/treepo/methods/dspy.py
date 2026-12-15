@@ -440,6 +440,7 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
         llm_config = _DSPyPromptedConfig(
             model=str(lm.get("model", "dspy")),
             api_base=lm.get("api_base"),
+            api_bases=tuple(str(u) for u in (lm.get("api_bases") or ()) if str(u).strip()),
             api_key=str(lm.get("api_key", "EMPTY")),
             timeout_seconds=float(lm.get("timeout_seconds", lm.get("timeout", 120.0)) or 120.0),
             verify_model=bool(lm.get("verify_model", True)),
@@ -682,12 +683,14 @@ class DSPyFamily(DSPyOptimizerMixin, PromptedLLMFamily):
         kind: str,
         iteration: int,
         traces: Sequence[Any],
+        **kwargs: Any,
     ) -> Mapping[str, Any]:
         artifact = dict(
             super()._artifact(
                 kind=kind,
                 iteration=iteration,
                 traces=traces,
+                **kwargs,
             )
         )
         if self._target_names():
@@ -956,6 +959,8 @@ def build_dspy_family(backend_config: Mapping[str, Any]) -> DSPyFamily:
     api_base = backend_config.get("api_base") or backend_config.get("base_url")
     if api_base is not None:
         lm.setdefault("api_base", api_base)
+    if backend_config.get("api_bases") is not None:
+        lm.setdefault("api_bases", tuple(str(u) for u in backend_config["api_bases"] if str(u).strip()))
     for flat_key in ("api_key", "temperature", "extra_body", "default_extra_body", "seed", "cache", "timeout", "timeout_seconds", "top_p"):
         if backend_config.get(flat_key) is not None:
             lm.setdefault(flat_key, backend_config[flat_key])

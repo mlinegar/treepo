@@ -3096,3 +3096,178 @@ def test_stage2_label_only_g_max_labeled_demos_zero_and_no_g_instruction_duplica
         fam_derived._dspy_signature_contract("g")["instructions_source"]
         == "derived_from_role_prompt_policy"
     )
+
+
+def test_http400_context_overflow_guard_role_demo_filtering_and_dspy_round_robin() -> None:
+    from types import SimpleNamespace
+
+    from treepo.methods._llm_tree import is_context_overflow_exception
+    from treepo.methods.dspy import DSPyFamilyConfig, build_dspy_family
+    from treepo.methods.llm import PromptedLLMFamily, PromptedLLMFamilyConfig
+
+    # 1. Runtime HTTP 400 context-length error under skip_overflow -> clean context_overflow trace
+    class FakeOverflowHTTPError(RuntimeError):
+        def __init__(self) -> None:
+            super().__init__("400 Client Error: Bad Request")
+            self.response = SimpleNamespace(
+                status_code=400,
+                text='{"error":{"message":"This model\'s maximum context length is 160000 tokens. However, you requested 175243 tokens."}}',
+            )
+
+    assert is_context_overflow_exception(FakeOverflowHTTPError())
+    assert not is_context_overflow_exception(RuntimeError("generic 500 internal error"))
+
+    def raising_client(*, messages: Any, **_kwargs: Any) -> str:
+        del messages
+        raise FakeOverflowHTTPError()
+
+    fam_llm = PromptedLLMFamily(
+        config=PromptedLLMFamilyConfig(
+            model="test-gemma4",
+            truncation_policy="skip_overflow",
+            max_context_tokens=160000,
+        ),
+        predict_fn=raising_client,
+    )
+    preds = fam_llm.score_roots_with_f(f=None, g=None, trees=["borderline long doc"])
+    assert preds == [None]
+    traces = fam_llm.last_eval_traces()
+    assert len(traces) == 1
+    assert traces[0]["status"] == "context_overflow"
+
+    # 2. Role-matched demo filtering in DSPy shared-g
+    class CloneableFakePredict:
+        def __init__(self) -> None:
+            self.demos: list[dict[str, str]] = [
+                {"prompt": "[TREEPO_G_CALL=merge]\nPART A + PART B", "state": "MERGED_DEMO"},
+                {"prompt": "[TREEPO_G_CALL=leaf]\nRAW CHUNK", "state": "LEAF_DEMO"},
+            ]
+
+        def deepcopy(self) -> "CloneableFakePredict":
+            clone = CloneableFakePredict()
+            clone.demos = list(self.demos)
+            return clone
+
+        def __call__(self, *, prompt: str) -> SimpleNamespace:
+            return SimpleNamespace(state=f"n_demos={len(self.demos)}:{prompt.splitlines()[0]}")
+
+    seen_lm_kwargs: list[dict[str, Any]] = []
+    fake_dspy = SimpleNamespace(
+        LM=lambda **kw: (seen_lm_kwargs.append(dict(kw)) or SimpleNamespace(**kw)),
+    )
+    fam_dspy = build_dspy_family(
+        {
+            "optimizer": "none",
+            "model": "gemma-4-31b",
+            "api_bases": ("http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"),
+            "dspy_module": fake_dspy,
+        }
+    )
+    prog = CloneableFakePredict()
+    leaf_view = fam_dspy._dspy_role_matched_g_program(prog, "[TREEPO_G_CALL=leaf]\nhello")
+    merge_view = fam_dspy._dspy_role_matched_g_program(prog, "[TREEPO_G_CALL=merge]\nhello")
+    recomp_view = fam_dspy._dspy_role_matched_g_program(prog, "[TREEPO_G_CALL=recompression]\nhello")
+    assert len(leaf_view.demos) == 1 and "leaf" in leaf_view.demos[0]["prompt"]
+    assert len(merge_view.demos) == 1 and "merge" in merge_view.demos[0]["prompt"]
+    assert len(recomp_view.demos) == 0
+    assert len(prog.demos) == 2  # persisted program itself untouched
+
+    # 3. Multi-endpoint round-robin across api_bases
+    lm0 = fam_dspy._dspy_lm(fake_dspy, round_robin=True)
+    lm1 = fam_dspy._dspy_lm(fake_dspy, round_robin=True)
+    assert lm0.api_base != lm1.api_base
+    assert {lm0.api_base, lm1.api_base} == {
+        "http://127.0.0.1:8000/v1",
+        "http://127.0.0.1:8001/v1",
+    }
+
+    # 4. Lightweight zero-DSPy quantile-stratified exemplar selection in PromptedLLMFamily
+    many_traces = [
+        SimpleNamespace(
+            tree_id=f"doc_{idx:02d}",
+            root_label=float(idx * 10 - 90),
+            text=f"Manifesto {idx} " + ("x" * 2500),
+            metadata={"doc_id": f"doc_{idx:02d}", "oracle_target": float(idx * 10 - 90)},
+        )
+        for idx in range(20)
+    ]
+    fam_q = PromptedLLMFamily(
+        config=PromptedLLMFamilyConfig(
+            model="test-gemma4",
+            max_supervised_examples=4,
+            max_supervised_example_chars=300,
+        )
+    )
+    f_art = fam_q.train_f(
+        f_init=None,
+        g=None,
+        traces=many_traces,
+        output_dir=Path("/tmp"),
+        iteration=1,
+    )
+    ex_lines = f_art["supervised_examples"].splitlines()
+    assert len(ex_lines) == 4
+    assert "doc_00" in ex_lines[0] and "doc_19" in ex_lines[-1]
+    assert all(len(line) < 400 for line in ex_lines)
+
+
+def test_train_f_ctree_summary_exemplars_checkpoint_digest_and_render_prompt_overflow(
+    tmp_path: Path,
+) -> None:
+    from treepo.chunking import chunk_batch_to_tree_records
+    from treepo.methods.contracts import normalize_f_mode
+    from treepo.methods.llm import (
+        PromptedLLMFamily,
+        PromptedLLMFamilyConfig,
+        prompted_ctree_g_artifact,
+    )
+
+    assert normalize_f_mode("learned") == "trained"
+    assert normalize_f_mode("trained") == "trained"
+    assert normalize_f_mode("frozen") == "frozen"
+
+    docs = [f"Section A {i}. " * 40 + "\n\n" + f"Section B {i}. " * 40 for i in range(6)]
+    ids = [f"tr_{i}" for i in range(6)]
+    labels = [float(i + 1) for i in range(6)]
+    train_recs = chunk_batch_to_tree_records(ids, docs, target_size=350, max_size=350, root_labels=labels)
+
+    seen_prompts: list[str] = []
+
+    def mock_chat(*, messages: Any, **_kw: Any) -> str:
+        user_msg = str(messages[-1]["content"])
+        seen_prompts.append(user_msg)
+        if "SCORE_HERE:" in user_msg:
+            anchors_block = user_msg.split("SCORE_HERE:", 1)[0]
+            return "5.5" if "target=" in anchors_block else "2.0"
+        return f"CTREE_SUMMARY({len(user_msg)})"
+
+    ckpt_path = tmp_path / "resume_ckpt.jsonl"
+    fam = PromptedLLMFamily(
+        config=PromptedLLMFamilyConfig(
+            model="test-gemma4",
+            prompt_template="ANCHORS:\n{supervised_examples}\nSCORE_HERE:\n{text}",
+            max_supervised_examples=2,
+            max_supervised_example_chars=400,
+            trace_checkpoint_path=str(ckpt_path),
+            truncation_policy="skip_overflow",
+            max_context_tokens=2000,
+            max_tokens=16,
+            max_completion_tokens=256,
+        ),
+        predict_fn=mock_chat,
+    )
+    g_art = prompted_ctree_g_artifact()
+
+    # Uncalibrated run writes checkpoint with f=None -> score 2.0
+    uncal_scores = fam.score_roots_with_f(f=None, g=g_art, trees=train_recs[:1])
+    assert uncal_scores == [2.0]
+
+    # train_f summarizes ONLY the 2 quantile-selected trees into C-Tree root summaries
+    f_art = fam.train_f(f_init=None, g=g_art, traces=train_recs, output_dir=tmp_path, iteration=1)
+    assert "CTREE_SUMMARY" in f_art["supervised_examples"]
+    assert f_art["train_f_token_usage"]["n_summarized_exemplars"] == 2
+
+    # Calibrated run MUST NOT hit the uncalibrated checkpoint digest -> score 5.5!
+    cal_scores = fam.score_roots_with_f(f=f_art, g=g_art, trees=train_recs[:1])
+    assert cal_scores == [5.5]
+

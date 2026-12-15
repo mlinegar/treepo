@@ -609,6 +609,43 @@ def is_meta_refusal(
     return bool(compiled.search(str(text or "")))
 
 
+_CONTEXT_OVERFLOW_ERROR_RE = re.compile(
+    r"(?:maximum\s+context\s+length"
+    r"|context[_\s-]*length[_\s-]*exceeded"
+    r"|context\s+window"
+    r"|max_model_len"
+    r"|max_position_embeddings"
+    r"|prompt\s+is\s+too\s+long"
+    r"|too\s+many\s+tokens"
+    r"|reduce\s+the\s+length\s+of\s+the\s+messages"
+    r"|input\s+(?:length|tokens).*exceed)",
+    re.I | re.S,
+)
+
+
+def is_context_overflow_exception(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates an upstream LLM context-window overflow."""
+
+    cls_name = type(exc).__name__
+    if cls_name in {"ContextWindowExceededError", "ContextOverflowError"}:
+        return True
+    parts: list[str] = [str(exc or "")]
+    response = getattr(exc, "response", None)
+    status_code = getattr(exc, "status_code", getattr(response, "status_code", None))
+    if response is not None:
+        try:
+            resp_text = getattr(response, "text", None)
+            if resp_text:
+                parts.append(str(resp_text))
+        except Exception:
+            pass
+    combined = "\n".join(p for p in parts if p)
+    if status_code is not None and int(status_code) not in {400, 413, 422}:
+        return False
+    return bool(_CONTEXT_OVERFLOW_ERROR_RE.search(combined))
+
+
+
 def count_tokens(
     text: str,
     token_count_fn: Callable[[str], int] | None = None,
@@ -2338,6 +2375,7 @@ __all__ = [
     "has_any_section_header",
     "invoke_chat_with_refusal_guard",
     "is_all_sections_no_mention",
+    "is_context_overflow_exception",
     "is_meta_refusal",
     "is_no_mention",
     "normalize_truncation_policy",

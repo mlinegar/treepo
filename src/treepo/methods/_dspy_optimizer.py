@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import itertools
 import json
 import math
+import re
 import threading
 import time
 import warnings
@@ -38,6 +40,7 @@ from treepo.methods._llm_tree import (
     execute_llm_trees,
     extract_section,
     has_any_section_header,
+    is_context_overflow_exception,
     is_meta_refusal,
     is_no_mention,
     tree_config_digest,
@@ -74,10 +77,14 @@ class DSPyOptimizerMixin:
         self._dspy_token_count_fn = token_count_fn
         self._dspy_g_metric = g_metric
         self._dspy_program_cache: dict[str, Any] = {}
+        self._dspy_role_program_cache: dict[tuple[int, int, str], Any] = {}
+        self._dspy_role_cache_lock = threading.Lock()
         self._dspy_default_program_ids: set[int] = set()
         self._dspy_lm_lock = threading.Lock()
         self._dspy_cached_lm: Any = None
         self._dspy_cached_lm_key: str | None = None
+        self._dspy_cached_lms_by_key: dict[str, Any] = {}
+        self._dspy_rr_counter = itertools.count()
 
     def _dspy_lm_configured(self) -> bool:
         lm_config = dict(self.dspy_config.lm_config or {})
@@ -104,7 +111,7 @@ class DSPyOptimizerMixin:
         if needs_dspy:
             try:
                 dspy_mod = self._require_dspy()
-                lm = self._dspy_lm(dspy_mod)
+                lm = self._dspy_lm(dspy_mod, round_robin=True)
             except ImportError:
                 dspy_mod = None
                 lm = None
@@ -177,7 +184,7 @@ class DSPyOptimizerMixin:
             create=True,
         )
         metric = self._dspy_f_metric
-        compiled = self._dspy_compile(
+        compiled, compile_usage = self._dspy_compile_with_usage(
             kind="f",
             program=program,
             metric=metric,
@@ -229,6 +236,11 @@ class DSPyOptimizerMixin:
                 "f_training_row_count_scope": "optimizer_compile_trainset_only",
                 "f_current_g_generation_executed": bool(train_source_counts["current_g_generated"]),
                 "skipped_over_budget_row_count": int(skipped_over_budget),
+                "compile_token_usage": {
+                    "prompt_tokens": int(compile_usage.input_tokens),
+                    "completion_tokens": int(compile_usage.output_tokens),
+                    "total_tokens": int(compile_usage.total_tokens or 0),
+                },
             }
         )
         if self._objective is not None:
@@ -420,7 +432,7 @@ class DSPyOptimizerMixin:
                 weight = _finite_positive(getattr(gold, "effective_weight", 1.0), default=1.0)
                 return self._dspy_weighted_reward(distance=distance, weight=weight)
 
-        compiled = self._dspy_compile(
+        compiled, compile_usage = self._dspy_compile_with_usage(
             kind="g",
             program=g_program,
             metric=metric,
@@ -510,6 +522,11 @@ class DSPyOptimizerMixin:
                 "seed_train_tree_states_executed": bool(seed_states_executed),
                 "seeded_node_state_count": int(seeded_node_state_count),
                 "skipped_over_budget_row_count": int(skipped_over_budget),
+                "compile_token_usage": {
+                    "prompt_tokens": int(compile_usage.input_tokens),
+                    "completion_tokens": int(compile_usage.output_tokens),
+                    "total_tokens": int(compile_usage.total_tokens or 0),
+                },
                 "g_training_role_evidence_source": "dspy_compiler_mixed_examples",
                 "same_g_across_node_roles": True,
                 "reduce_g_is_derived": True,
@@ -744,8 +761,9 @@ class DSPyOptimizerMixin:
             last_state = ""
             try:
                 for attempt in range(max_refusal_retries + 1):
+                    target_g = self._dspy_role_matched_g_program(g_program, current_prompt)
                     raw, call_usage = self._dspy_invoke_with_usage(
-                        g_program, lambda p=current_prompt: _invoke_program(g_program, prompt=p)
+                        target_g, lambda p=current_prompt, prog=target_g: _invoke_program(prog, prompt=p)
                     )
                     total_usage = _sum_token_usage(total_usage, call_usage)
                     state = _prediction_state(raw)
@@ -813,6 +831,17 @@ class DSPyOptimizerMixin:
                     status="g_error",
                     error=str(exc),
                 )
+            except Exception as exc:
+                if skip_eval_overflow and is_context_overflow_exception(exc):
+                    return CallExecutionOutcome(
+                        text="",
+                        usage=total_usage,
+                        latency_ms=(time.perf_counter() - started) * 1000.0,
+                        meta_refusal_retries=retries,
+                        status="context_overflow",
+                        error=str(exc),
+                    )
+                raise
 
         def leaf_fn(_idx: int, node: Any, trace: Any) -> CallExecutionOutcome:
             is_singleton_doc = bool(node.total_chunks == 1 and node.is_root)
@@ -976,6 +1005,15 @@ class DSPyOptimizerMixin:
                     "parse_error",
                     str(exc),
                 )
+            except Exception as exc:
+                if skip_eval_overflow and is_context_overflow_exception(exc):
+                    return (
+                        None,
+                        [],
+                        "context_overflow",
+                        str(exc),
+                    )
+                raise
 
         traces = execute_llm_trees(
             tree_list,
@@ -1117,10 +1155,18 @@ class DSPyOptimizerMixin:
             if accepts_tree:
                 call_kwargs["tree"] = trace
             started = time.perf_counter()
-            raw, sec_usage = self._dspy_invoke_with_usage(
-                f_program,
-                lambda kw=call_kwargs: _invoke_program(f_program, **kw),
-            )
+            try:
+                raw, sec_usage = self._dspy_invoke_with_usage(
+                    f_program,
+                    lambda kw=call_kwargs: _invoke_program(f_program, **kw),
+                )
+            except Exception as exc:
+                if (
+                    self.dspy_config.truncation_policy == "skip_overflow"
+                    and is_context_overflow_exception(exc)
+                ):
+                    return None, call_records, "context_overflow", str(exc)
+                raise
             raw_scalar = (
                 raw["prediction_json"]
                 if isinstance(raw, Mapping) and "prediction_json" in raw
@@ -1491,7 +1537,8 @@ class DSPyOptimizerMixin:
             last_state = ""
             for attempt in range(max_refusal_retries + 1):
                 with self._dspy_lm_context(g_program):
-                    state = _prediction_state(_invoke_program(g_program, prompt=current_prompt))
+                    target_g = self._dspy_role_matched_g_program(g_program, current_prompt)
+                    state = _prediction_state(_invoke_program(target_g, prompt=current_prompt))
                 last_state = state
                 if not state:
                     return ""
@@ -1653,6 +1700,85 @@ class DSPyOptimizerMixin:
             seed=int(self.dspy_config.split_seed),
         )
 
+    def _dspy_role_matched_g_program(self, g_program: Any, prompt: str) -> Any:
+        """Return a thread-safe role-filtered view of ``g_program`` so leaf calls never receive merge-only demos."""
+
+        if g_program is None:
+            return None
+        demos = getattr(g_program, "demos", None)
+        if not isinstance(demos, list) or not demos:
+            return g_program
+        call_role = _extract_treepo_g_call_role(prompt)
+        if call_role is None:
+            return g_program
+        demo_roles = [
+            _extract_treepo_g_call_role(
+                d.get("prompt", "") if isinstance(d, Mapping) else getattr(d, "prompt", "")
+            )
+            for d in demos
+        ]
+        # Only filter when demos carry explicit [TREEPO_G_CALL=...] tags and mismatch exists.
+        if not any(r is not None and r != call_role for r in demo_roles):
+            return g_program
+        deepcopy_fn = getattr(g_program, "deepcopy", None)
+        if not callable(deepcopy_fn):
+            return g_program
+        cache_key = (id(g_program), len(demos), call_role)
+        with self._dspy_role_cache_lock:
+            cached = self._dspy_role_program_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            filtered = [
+                d for d, r in zip(demos, demo_roles) if r is None or r == call_role
+            ]
+            cloned = deepcopy_fn()
+            cloned.demos = list(filtered)
+            self._dspy_role_program_cache[cache_key] = cloned
+            return cloned
+
+    def _dspy_compile_with_usage(
+        self,
+        *,
+        kind: str,
+        program: Any,
+        metric: Any,
+        trainset: Sequence[Any],
+        valset: Sequence[Any],
+    ) -> tuple[Any, TokenUsage]:
+        if self._dspy_compiler is not None:
+            return (
+                self._dspy_compile(
+                    kind=kind,
+                    program=program,
+                    metric=metric,
+                    trainset=trainset,
+                    valset=valset,
+                ),
+                TokenUsage(),
+            )
+        dspy_mod = self._require_dspy()
+        if hasattr(dspy_mod, "track_usage"):
+            with dspy_mod.track_usage() as tracker:
+                compiled = self._dspy_compile(
+                    kind=kind,
+                    program=program,
+                    metric=metric,
+                    trainset=trainset,
+                    valset=valset,
+                )
+                usage = _token_usage_from_dspy_tracker(tracker.get_total_tokens())
+            return compiled, usage
+        return (
+            self._dspy_compile(
+                kind=kind,
+                program=program,
+                metric=metric,
+                trainset=trainset,
+                valset=valset,
+            ),
+            TokenUsage(),
+        )
+
     def _dspy_compile(
         self,
         *,
@@ -1756,7 +1882,7 @@ class DSPyOptimizerMixin:
             return cls(metric=metric, **kwargs)
         raise ValueError(f"unsupported DSPy optimizer: {name!r}")
 
-    def _dspy_lm(self, dspy: Any) -> Any:
+    def _dspy_lm(self, dspy: Any, *, round_robin: bool = False) -> Any:
         lm_config = dict(self.dspy_config.lm_config or {})
         explicit_lm = lm_config.get("lm", lm_config.get("current_lm"))
         if explicit_lm is not None:
@@ -1775,7 +1901,14 @@ class DSPyOptimizerMixin:
         if isinstance(lm_config.get("extra_body"), Mapping):
             extra_body.update(dict(lm_config["extra_body"]))
         timeout_val = lm_config.get("timeout", lm_config.get("timeout_seconds"))
+        raw_bases = lm_config.get("api_bases") or getattr(self.config, "api_bases", None) or ()
+        bases = tuple(str(u).strip() for u in raw_bases if str(u).strip())
         api_base = lm_config.get("api_base") or lm_config.get("base_url")
+        if round_robin and len(bases) > 1:
+            rr_idx = next(self._dspy_rr_counter) % len(bases)
+            api_base = bases[rr_idx]
+        elif not api_base and bases:
+            api_base = bases[0]
         api_key = lm_config.get("api_key")
         if api_base and not api_key:
             api_key = "EMPTY"
@@ -1818,9 +1951,14 @@ class DSPyOptimizerMixin:
         filtered = {key: value for key, value in kwargs.items() if value is not None}
         cache_key = json.dumps(filtered, sort_keys=True, default=str)
         with self._dspy_lm_lock:
+            cached = self._dspy_cached_lms_by_key.get(cache_key)
+            if cached is not None:
+                return cached
             if self._dspy_cached_lm is not None and self._dspy_cached_lm_key == cache_key:
+                self._dspy_cached_lms_by_key[cache_key] = self._dspy_cached_lm
                 return self._dspy_cached_lm
             lm = _invoke_supported(dspy.LM, filtered)
+            self._dspy_cached_lms_by_key[cache_key] = lm
             self._dspy_cached_lm = lm
             self._dspy_cached_lm_key = cache_key
             return lm
@@ -2468,6 +2606,16 @@ def _format_role_policy_instructions(
             "disclaimer."
         )
     return "\n".join(parts)
+
+
+_TREEPO_G_CALL_ROLE_RE = re.compile(r"^\s*\[TREEPO_G_CALL=(leaf|merge|recompression)\]", re.I)
+
+
+def _extract_treepo_g_call_role(prompt: Any) -> str | None:
+    match = _TREEPO_G_CALL_ROLE_RE.match(str(prompt or ""))
+    if match is None:
+        return None
+    return str(match.group(1)).lower()
 
 
 def _is_identity_g_artifact(artifact: Any) -> bool:

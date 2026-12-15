@@ -36,9 +36,11 @@ def normalize_g_mode(value: Any) -> str:
 
 
 def normalize_f_mode(value: Any) -> str:
-    """Return the readout execution policy (``trained`` or ``frozen``)."""
+    """Return the readout execution policy (``trained`` or ``frozen``; accepts ``learned`` alias)."""
 
     mode = str(value or F_MODE_TRAINED).strip().lower()
+    if mode == "learned":
+        mode = F_MODE_TRAINED
     if mode not in F_MODES:
         raise ValueError(f"f_mode must be one of {F_MODES!r}, got {value!r}")
     return mode
