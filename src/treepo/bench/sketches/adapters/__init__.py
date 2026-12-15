@@ -44,7 +44,9 @@ def make_count_min_adapter(*, num_hashes: int = 5, num_buckets: int = 256):
 
 
 def make_frequent_strings_adapter(*, lg_max_map_size: int = 8):
-    from treepo.bench.sketches.adapters.datasketches_frequency import FrequentStringsDatasketchesAdapter
+    from treepo.bench.sketches.adapters.datasketches_frequency import (
+        FrequentStringsDatasketchesAdapter,
+    )
 
     return FrequentStringsDatasketchesAdapter(lg_max_map_size=int(lg_max_map_size))
 
@@ -56,7 +58,9 @@ def make_kll_floats_adapter(*, k: int = 200):
 
 
 def make_quantiles_floats_adapter(*, k: int = 128):
-    from treepo.bench.sketches.adapters.datasketches_quantiles import QuantilesFloatsDatasketchesAdapter
+    from treepo.bench.sketches.adapters.datasketches_quantiles import (
+        QuantilesFloatsDatasketchesAdapter,
+    )
 
     return QuantilesFloatsDatasketchesAdapter(k=int(k))
 
@@ -68,7 +72,9 @@ def make_req_floats_adapter(*, k: int = 12, high_rank_accuracy: bool = True):
 
 
 def make_tdigest_double_adapter(*, k: int = 200):
-    from treepo.bench.sketches.adapters.datasketches_quantiles import TDigestDoubleDatasketchesAdapter
+    from treepo.bench.sketches.adapters.datasketches_quantiles import (
+        TDigestDoubleDatasketchesAdapter,
+    )
 
     return TDigestDoubleDatasketchesAdapter(k=int(k))
 

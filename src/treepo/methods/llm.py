@@ -1236,7 +1236,6 @@ class PromptedLLMFamily:
         f_examples = _artifact_examples(f)
         f_per_target = _artifact_per_target_examples(f)
         g_examples = _artifact_examples(g)
-        sup_examples = "\n".join(x for x in (f_examples, g_examples) if x).strip()
         names = self._target_names()
         all_headers = tuple(
             policy.section_headers

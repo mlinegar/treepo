@@ -297,3 +297,101 @@ def test_benchmarks_are_not_top_level_exports() -> None:
         importlib.import_module("treepo.runtime")
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("treepo.sketches")
+
+
+def test_public_treepo_llm_ctree_exports_and_py_typed() -> None:
+    pkg_root = Path(__file__).resolve().parents[1]
+    assert (pkg_root / "src" / "treepo" / "py.typed").is_file()
+    license_txt = (pkg_root / "LICENSE").read_text(encoding="utf-8")
+    assert "MIT License" in license_txt
+
+    src_root = pkg_root / "src"
+    code = """
+import json
+import sys
+from treepo.llm import (
+    NO_MENTION_SENTINEL,
+    RolePromptPolicy,
+    chunk_and_average_no_merge_g_artifact,
+    exact_additive_merge_g_artifact,
+    prompted_ctree_g_artifact,
+)
+heavy = ["datasets", "dspy", "openai", "pandas", "peft", "scipy", "sentence_transformers", "sklearn", "torch", "transformers", "trl", "vllm"]
+g = prompted_ctree_g_artifact(no_mention_sentinel=NO_MENTION_SENTINEL)
+g_exact = exact_additive_merge_g_artifact()
+g_avg = chunk_and_average_no_merge_g_artifact()
+pol = RolePromptPolicy()
+print(json.dumps({
+    "heavy": {name: name in sys.modules for name in heavy},
+    "sentinel": NO_MENTION_SENTINEL,
+    "g_op": g["operator"],
+    "exact_op": g_exact["operator"],
+    "avg_op": g_avg["operator"],
+    "has_leaf": bool(pol.leaf_system),
+}, sort_keys=True))
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src_root) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    payload = json.loads(proc.stdout)
+    assert all(not v for v in payload["heavy"].values())
+    assert payload["sentinel"] == "[NO_RELEVANT_MENTION]"
+    assert payload["g_op"] == "prompted_ctree_g"
+    assert payload["exact_op"] == "exact_additive_merge_g"
+    assert payload["avg_op"] == "chunk_and_average_no_merge"
+    assert payload["has_leaf"] is True
+
+    # Also verify reverse import order (`_llm_tree` imported before `treepo.llm`) has zero circular import
+    rev = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from treepo.methods._llm_tree import prompted_ctree_g_artifact as g1; "
+            "from treepo.llm import prompted_ctree_g_artifact as g2; "
+            "assert g1 is g2",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert rev.returncode == 0
+
+
+def test_core_numpy_only_chunking_audit_and_dsl_smoke() -> None:
+    import numpy as np
+
+    from treepo.audit import clopper_pearson_upper, cross_tree_disagreement_bound, wsr_betting_ucl
+    from treepo.chunking import chunk_batch_to_tree_records
+    from treepo.dsl import post_stratified_subgroup_contrast, power_tuned_ppi_srswor
+
+    recs = chunk_batch_to_tree_records(
+        ["doc_1", "doc_2"],
+        ["Paragraph one. " * 40, "Paragraph two. " * 40],
+        target_size=200,
+        max_size=250,
+    )
+    assert len(recs) == 2 and all(len(r.nodes) >= 3 for r in recs)
+    assert 0.0 < clopper_pearson_upper(0, 29, alpha=0.05) < 0.10
+    assert wsr_betting_ucl(np.zeros(30), upper_bound=1.0, alpha=0.05) < 0.15
+    dis = cross_tree_disagreement_bound(np.array([2.0, 4.0]), np.array([2.0, 6.0]), eps=0.5)
+    assert dis.lower_bound >= 0.0
+
+    y_hat = np.linspace(1.0, 7.0, 40)
+    y_true = y_hat + 0.1
+    idx = np.arange(0, 40, 2)
+    ppi = power_tuned_ppi_srswor(y_hat, y_true[idx], idx, crossfit=True, seed=0)
+    assert abs(ppi.estimate - float(np.mean(y_true))) < 0.25
+
+    mask_a = np.arange(40) < 16
+    mask_b = (np.arange(40) >= 16) & (np.arange(40) < 32)
+    ps = post_stratified_subgroup_contrast(y_hat, mask_a, mask_b, y_true[idx], idx, seed=0)
+    assert abs(ps.estimate - float(np.mean(y_true[mask_a]) - np.mean(y_true[mask_b]))) < 0.25
+
+

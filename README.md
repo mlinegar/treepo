@@ -42,6 +42,7 @@ The core install is slim (numpy only). Heavy stacks are extras: `treepo[torch]`
 for the neural-operator families (`fno`, `neural_operator`), `treepo[lda]` for
 the sklearn LDA family, `treepo[hf]` for Hugging Face dataset export,
 `treepo[sketches]` for sketch backends, `treepo[llm]` for LLM clients,
+`treepo[tokenizers]` for fast Rust token-offset chunking (`TokenOffsetIndex`),
 `treepo[dspy]` for optimizer-backed prompt programs, `treepo[bench]` for
 benchmark config IO, and `treepo[all]` for everything.
 Missing extras fail lazily at first use with the extra named in the error.
@@ -66,14 +67,16 @@ OpenAI-compatible APIs, and multi-port `api_bases` round-robin pools), or any
 direct Python callable via `predict_fn` (such as Transformers pipelines).
 Beyond direct scoring (`g_mode="identity"`), `family="llm"` executes full fixed
 pure-LLM C-Trees (`g_mode="fixed"` with `prompted_ctree_g_artifact`,
-`exact_additive_merge_g_artifact`, or `chunk_and_average_no_merge_g_artifact`),
-including multi-target `K>1` shared trees (`root_target_partial=True`,
-`f_readout_mode="per_target_section"`), `RolePromptPolicy`, lossless
-`no_mention_sentinel` merge bypass, runtime `META_REFUSAL_RE` guard, explicit
-`truncation_policy`, and deadlock-free DAG concurrency (`max_concurrency`). It
-does not optimize `g`. DSPy runs (`family="dspy"`, `treepo[dspy]`) use the same
-serving stack to compile the joint readout `f` (or hold `f_mode="frozen"`) and
-one shared `g` with optional `local_law_weight > 0`.
+`exact_additive_merge_g_artifact`, or `chunk_and_average_no_merge_g_artifact`
+from `treepo.llm`), including multi-target `K>1` shared trees
+(`root_target_partial=True`, `f_readout_mode="per_target_section"`),
+`RolePromptPolicy`, lossless `no_mention_sentinel` merge bypass, runtime
+`META_REFUSAL_RE` guard, explicit `truncation_policy`, deadlock-free DAG
+concurrency (`max_concurrency`), and zero-DSPy quantile-stratified C-Tree
+summary readout calibration (`f_mode="trained"`). It does not optimize `g`.
+DSPy runs (`family="dspy"`, `treepo[dspy]`) use the same serving stack to
+compile the joint readout `f` (or hold `f_mode="frozen"`) and one shared `g`
+with optional `local_law_weight > 0`.
 
 One common local setup is:
 

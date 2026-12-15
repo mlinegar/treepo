@@ -8,8 +8,7 @@ name = "treepo"
 version = "0.2.0"
 description = "Composable tree operators, structure-aware chunking, local-law auditing, and design-based inference for C-TreePO"
 readme = "README.md"
-# LicenseRef- prefix (PEP 639) for custom non-SPDX licenses like PolyForm-NC.
-license = "LicenseRef-PolyForm-Noncommercial-2.0.0-pre.2"
+license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{name = "Mitchell Linegar"}]
@@ -26,9 +25,8 @@ keywords = [
   "political-science",
 ]
 classifiers = [
-  # License classifier removed per PEP 639 — license expression above
-  # (LicenseRef-PolyForm-Noncommercial-2.0.0-pre.2) is the canonical signal.
-  "Development Status :: 3 - Alpha",
+  # License classifier omitted per PEP 639 — SPDX `license = "MIT"` above is canonical.
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
@@ -72,6 +70,9 @@ sketches = [
 llm = [
   "requests>=2.31.0",
 ]
+tokenizers = [
+  "tokenizers>=0.20.0",
+]
 dspy = [
   "dspy>=3.0.4,<4",
 ]
@@ -84,6 +85,7 @@ all = [
   "pyyaml>=6.0",
   "datasketches>=5.2.0",
   "requests>=2.31.0",
+  "tokenizers>=0.20.0",
   "dspy>=3.0.4,<4",
 ]
 
@@ -110,6 +112,7 @@ dev = [
   "datasets>=2.14.0",
   "datasketches>=5.2.0",
   "requests>=2.31.0",
+  "tokenizers>=0.20.0",
   "dspy>=3.0.4,<4",
 ]
 
@@ -119,6 +122,9 @@ treepo-bench = "treepo.bench.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["treepo*"]
+
+[tool.setuptools.package-data]
+treepo = ["py.typed"]
 
 # uv-specific tooling config
 [tool.uv]

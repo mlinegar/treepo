@@ -7,6 +7,9 @@ compression-tree predictions with held-out probability samples of gold labels:
   exact SRSWOR variance, normal & ``t_{n-1}`` CIs, gold-only comparison, and
   residual variance ratio ``s_e^2 / s_Y^2``.
 - :func:`subgroup_contrast_srswor`: design-unbiased subgroup contrast under SRSWOR.
+- :func:`post_stratified_subgroup_contrast`: conditional post-stratified two-domain
+  contrast ``mu_A - mu_B`` eliminating random domain-count noise, supporting plain
+  DSL, plug-in / K-fold LTFO PPI++, and Welch--Satterthwaite ``t``-intervals.
 - :func:`power_tuned_ppi_srswor`: PPI++ / GREG power-tuned difference mean with
   optional ``[0, 1]`` clipping and finite-population-exact K-fold cross-fitting.
 - :func:`allocate_disagreement_strata` & :func:`stratified_difference_estimate`:
@@ -67,6 +70,46 @@ class DifferenceEstimateResult:
     N: int
     fpc: float
     df: int
+    alpha: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PostStratifiedContrastResult:
+    """Result of conditional post-stratified two-domain contrast ``mu_A - mu_B``."""
+
+    estimate: float
+    variance: float
+    se: float
+    ci_normal: Tuple[float, float]
+    ci_t: Tuple[float, float]
+    df_satterthwaite: float
+    gold_only_estimate: float
+    gold_only_variance: float
+    gold_only_se: float
+    gold_only_ci_normal: Tuple[float, float]
+    gold_only_ci_t: Tuple[float, float]
+    gold_only_df_satterthwaite: float
+    plain_dsl_estimate: float
+    plain_dsl_variance: float
+    plain_dsl_se: float
+    plain_dsl_ci_normal: Tuple[float, float]
+    plain_dsl_ci_t: Tuple[float, float]
+    naive_plugin_estimate: float
+    lambda_a: float
+    lambda_b: float
+    variance_ratio: float
+    label_savings: float
+    n_a: int
+    n_b: int
+    N_a: int
+    N_b: int
+    n: int
+    N: int
+    power_tuned: bool
+    crossfit: bool
     alpha: float
 
     def to_dict(self) -> Dict[str, Any]:
@@ -480,6 +523,210 @@ def subgroup_contrast_srswor(
     )
 
 
+def post_stratified_subgroup_contrast(
+    y_hat_all: Sequence[float],
+    group_a_mask: Sequence[bool],
+    group_b_mask: Sequence[bool],
+    y_gold_sampled: Sequence[float],
+    sampled_idx: Sequence[int],
+    *,
+    alpha: float = 0.05,
+    power_tune: bool = True,
+    crossfit: bool = True,
+    clip_lambda: Union[bool, Optional[Tuple[float, float]]] = True,
+    n_folds: int = 5,
+    seed: Optional[int] = 0,
+) -> PostStratifiedContrastResult:
+    """Conditional post-stratified two-domain contrast ``mu_A - mu_B`` under SRSWOR.
+
+    Conditioning on realized domain sample sizes ``(n_A, n_B)`` with ``n_A, n_B >= 2``,
+    ``S ∩ A`` and ``S ∩ B`` are independent SRSWOR draws from disjoint domains ``A``
+    and ``B``. Evaluating domain estimators independently inside ``A`` and ``B``
+    eliminates random group-count noise from un-normalized Horvitz-Thompson differences.
+    When ``crossfit=True`` and ``2 <= n_g < 4``, falls back inside domain ``g`` to the
+    exact-unbiased ``lambda_g = 0`` domain sample mean.
+    """
+    y_hat, y_gold, idx = _validate_srswor_inputs(
+        y_hat_all, y_gold_sampled, sampled_idx, alpha
+    )
+    mask_a = np.asarray(group_a_mask, dtype=bool)
+    mask_b = np.asarray(group_b_mask, dtype=bool)
+    pop_n = int(y_hat.size)
+    if mask_a.shape != (pop_n,) or mask_b.shape != (pop_n,):
+        raise ValueError("group_a_mask and group_b_mask must match length of y_hat_all.")
+    if bool(np.any(mask_a & mask_b)):
+        raise ValueError("group_a_mask and group_b_mask must be disjoint.")
+
+    idx_a_all = np.flatnonzero(mask_a)
+    idx_b_all = np.flatnonzero(mask_b)
+    pop_a = int(idx_a_all.size)
+    pop_b = int(idx_b_all.size)
+    if pop_a < 2 or pop_b < 2:
+        raise ValueError(
+            f"Both subgroup domains require >= 2 population units (got N_A={pop_a}, N_B={pop_b})."
+        )
+
+    pos_in_a = {int(g_i): loc for loc, g_i in enumerate(idx_a_all)}
+    pos_in_b = {int(g_i): loc for loc, g_i in enumerate(idx_b_all)}
+    loc_a_list: List[int] = []
+    yg_a_list: List[float] = []
+    loc_b_list: List[int] = []
+    yg_b_list: List[float] = []
+    for s_pos, g_i in enumerate(idx.tolist()):
+        gi = int(g_i)
+        if gi in pos_in_a:
+            loc_a_list.append(pos_in_a[gi])
+            yg_a_list.append(float(y_gold[s_pos]))
+        elif gi in pos_in_b:
+            loc_b_list.append(pos_in_b[gi])
+            yg_b_list.append(float(y_gold[s_pos]))
+
+    loc_a = np.asarray(loc_a_list, dtype=int)
+    loc_b = np.asarray(loc_b_list, dtype=int)
+    yg_a_s = np.asarray(yg_a_list, dtype=float)
+    yg_b_s = np.asarray(yg_b_list, dtype=float)
+    if loc_a.size < 2 or loc_b.size < 2:
+        raise ValueError(
+            f"post_stratified_subgroup_contrast requires >= 2 sampled units in each domain "
+            f"(got n_A={loc_a.size}, n_B={loc_b.size})."
+        )
+
+    yh_a = y_hat[idx_a_all]
+    yh_b = y_hat[idx_b_all]
+    naive_est = float(np.mean(yh_a) - np.mean(yh_b))
+
+    da = difference_estimate_srswor(yh_a, yg_a_s, loc_a, alpha=alpha)
+    db = difference_estimate_srswor(yh_b, yg_b_s, loc_b, alpha=alpha)
+    df_a = float(max(1, int(loc_a.size) - 1))
+    df_b = float(max(1, int(loc_b.size) - 1))
+    z_crit = float(norm_ppf(1.0 - alpha / 2.0))
+
+    def _combine(
+        est_1: float, var_1: float, df_1: float, est_2: float, var_2: float, df_2: float
+    ) -> Tuple[float, float, float, float, Tuple[float, float], Tuple[float, float]]:
+        diff = float(est_1 - est_2)
+        v1 = max(0.0, float(var_1))
+        v2 = max(0.0, float(var_2))
+        v_tot = v1 + v2
+        se_tot = math.sqrt(v_tot)
+        denom = 0.0
+        if v1 > 0.0 and df_1 > 0.0:
+            denom += (v1 * v1) / df_1
+        if v2 > 0.0 and df_2 > 0.0:
+            denom += (v2 * v2) / df_2
+        df_sw = (
+            max(1.0, (v_tot * v_tot) / denom)
+            if (v_tot > 0.0 and denom > 0.0)
+            else max(1.0, df_1 + df_2)
+        )
+        t_crit = float(t_ppf(1.0 - alpha / 2.0, df=df_sw))
+        return (
+            diff,
+            v_tot,
+            se_tot,
+            df_sw,
+            _ci_pair(diff, se_tot, z_crit),
+            _ci_pair(diff, se_tot, t_crit),
+        )
+
+    g_est, g_var, g_se, g_df, g_cn, g_ct = _combine(
+        da.gold_only_estimate, da.gold_only_variance, df_a,
+        db.gold_only_estimate, db.gold_only_variance, df_b,
+    )
+    p_est, p_var, p_se, p_df, p_cn, p_ct = _combine(
+        da.estimate, da.variance, df_a,
+        db.estimate, db.variance, df_b,
+    )
+
+    if not power_tune:
+        est, var_est, se_est, df_est, cn, ct = p_est, p_var, p_se, p_df, p_cn, p_ct
+        lam_a, lam_b = 1.0, 1.0
+    else:
+        seed_b = None if seed is None else int(seed) + 7919
+        if not crossfit:
+            pa = power_tuned_ppi_srswor(
+                yh_a, yg_a_s, loc_a, alpha=alpha, clip_lambda=clip_lambda, crossfit=False
+            )
+            pb = power_tuned_ppi_srswor(
+                yh_b, yg_b_s, loc_b, alpha=alpha, clip_lambda=clip_lambda, crossfit=False
+            )
+            est_a, var_a, lam_a = pa.estimate, pa.variance, pa.lambda_hat
+            est_b, var_b, lam_b = pb.estimate, pb.variance, pb.lambda_hat
+        else:
+            if loc_a.size >= 4:
+                ca = power_tuned_ppi_srswor(
+                    yh_a,
+                    yg_a_s,
+                    loc_a,
+                    alpha=alpha,
+                    clip_lambda=clip_lambda,
+                    crossfit=True,
+                    n_folds=min(int(n_folds), int(loc_a.size)),
+                    seed=seed,
+                )
+                est_a, var_a, lam_a = ca.estimate, ca.variance, ca.lambda_hat
+            else:
+                est_a, var_a, lam_a = da.gold_only_estimate, da.gold_only_variance, 0.0
+            if loc_b.size >= 4:
+                cb = power_tuned_ppi_srswor(
+                    yh_b,
+                    yg_b_s,
+                    loc_b,
+                    alpha=alpha,
+                    clip_lambda=clip_lambda,
+                    crossfit=True,
+                    n_folds=min(int(n_folds), int(loc_b.size)),
+                    seed=seed_b,
+                )
+                est_b, var_b, lam_b = cb.estimate, cb.variance, cb.lambda_hat
+            else:
+                est_b, var_b, lam_b = db.gold_only_estimate, db.gold_only_variance, 0.0
+        est, var_est, se_est, df_est, cn, ct = _combine(
+            est_a, var_a, df_a, est_b, var_b, df_b
+        )
+
+    if g_var > 0.0:
+        var_ratio = var_est / g_var
+        savings = 1.0 - var_ratio
+    else:
+        var_ratio = float("nan")
+        savings = float("nan")
+
+    return PostStratifiedContrastResult(
+        estimate=est,
+        variance=var_est,
+        se=se_est,
+        ci_normal=cn,
+        ci_t=ct,
+        df_satterthwaite=df_est,
+        gold_only_estimate=g_est,
+        gold_only_variance=g_var,
+        gold_only_se=g_se,
+        gold_only_ci_normal=g_cn,
+        gold_only_ci_t=g_ct,
+        gold_only_df_satterthwaite=g_df,
+        plain_dsl_estimate=p_est,
+        plain_dsl_variance=p_var,
+        plain_dsl_se=p_se,
+        plain_dsl_ci_normal=p_cn,
+        plain_dsl_ci_t=p_ct,
+        naive_plugin_estimate=naive_est,
+        lambda_a=float(lam_a),
+        lambda_b=float(lam_b),
+        variance_ratio=var_ratio,
+        label_savings=savings,
+        n_a=int(loc_a.size),
+        n_b=int(loc_b.size),
+        N_a=pop_a,
+        N_b=pop_b,
+        n=int(idx.size),
+        N=pop_n,
+        power_tuned=bool(power_tune),
+        crossfit=bool(power_tune and crossfit),
+        alpha=float(alpha),
+    )
+
+
 def _has_missing_1d(arr: np.ndarray) -> bool:
     """Fast missing-value check on 1D group/cluster arrays."""
     kind = arr.dtype.kind
@@ -528,7 +775,9 @@ def _sum_by_group(mat: np.ndarray, codes: np.ndarray, n_groups: int) -> np.ndarr
 
 
 def _estimate_lambda(
-    y_gold: np.ndarray, y_hat: np.ndarray, clip_lambda: bool
+    y_gold: np.ndarray,
+    y_hat: np.ndarray,
+    clip_lambda: Union[bool, Optional[Tuple[float, float]]],
 ) -> Tuple[float, float]:
     n_obs = y_gold.size
     if n_obs < 2:
@@ -539,7 +788,12 @@ def _estimate_lambda(
         return 0.0, 0.0
     dy_g = y_gold - np.mean(y_gold)
     lam_raw = float(np.dot(dy_g, dy_h)) / ss_h
-    lam = float(min(1.0, max(0.0, lam_raw))) if clip_lambda else float(lam_raw)
+    if isinstance(clip_lambda, tuple) and len(clip_lambda) == 2:
+        lam = float(min(float(clip_lambda[1]), max(float(clip_lambda[0]), lam_raw)))
+    elif clip_lambda:
+        lam = float(min(1.0, max(0.0, lam_raw)))
+    else:
+        lam = float(lam_raw)
     return lam, float(lam_raw)
 
 
@@ -548,7 +802,7 @@ def power_tuned_ppi_srswor(
     y_gold_sampled: Sequence[float],
     sampled_idx: Sequence[int],
     alpha: float = 0.05,
-    clip_lambda: bool = True,
+    clip_lambda: Union[bool, Optional[Tuple[float, float]]] = True,
     crossfit: bool = False,
     n_folds: int = 5,
     seed: Optional[int] = 0,
@@ -2976,6 +3230,7 @@ __all__ = [
     "DSLOlsResult",
     "DifferenceEstimateResult",
     "GoldSampleSizeResult",
+    "PostStratifiedContrastResult",
     "PowerTunedPPIResult",
     "StratifiedDifferenceResult",
     "StratumAllocationResult",
@@ -2987,6 +3242,7 @@ __all__ = [
     "dsl_ppipp_estimate",
     "gold_sample_size",
     "gold_sample_size_calculator",
+    "post_stratified_subgroup_contrast",
     "power_tuned_ppi_srswor",
     "stratified_difference_estimate",
     "subgroup_contrast_srswor",

@@ -6,9 +6,9 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from treepo.common import jsonable
 from treepo.local_law import LocalLawAuditRow, audit_local_laws
 from treepo.methods.preference import PreferenceDataset, export_preference_records
-from treepo.common import jsonable
 from treepo.tree import (
     TreeRecord,
     local_law_rows_from_tree_records,

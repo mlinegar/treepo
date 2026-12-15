@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from treepo.common import finite_float
 from treepo.local_law import (
     LOCAL_LAW_OBJECTIVE_CORRECTED,
     LOCAL_LAW_OBJECTIVE_MODES,
@@ -11,8 +12,6 @@ from treepo.local_law import (
     corrected_local_law_loss,
     normalize_local_law_objective_mode,
 )
-from treepo.common import finite_float
-
 
 try:
     import torch

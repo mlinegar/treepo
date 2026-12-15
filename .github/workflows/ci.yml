@@ -29,7 +29,7 @@ jobs:
         run: uv run --python ${{ matrix.python-version }} pytest tests/
 
   release-gate:
-    # Runs the package release checks with frozen deps.
+    # Runs the package release checks with frozen deps and tests built wheels in isolated slim envs.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,16 +55,24 @@ jobs:
       - name: Tutorial smoke tests
         run: uv run pytest -q tests/test_tutorials_smoke.py
 
-      - name: Lint core modules and tutorials
+      - name: Lint entire package and tutorials
         run: >-
           uv run ruff check
-          src/treepo/chunking.py
-          src/treepo/audit.py
-          src/treepo/dsl.py
-          src/treepo/_math_stats.py
-          src/treepo/methods/_llm_tree.py
+          src/treepo
           examples/tutorials
           tests/test_tutorials_smoke.py
 
       - name: Build wheel and sdist
         run: uv build --wheel --sdist --out-dir /tmp/treepo_release_artifacts
+
+      - name: Slim wheel smoke test (numpy-only core, zero optional deps)
+        run: |
+          WHEEL=$(ls /tmp/treepo_release_artifacts/treepo-*.whl)
+          uv run --isolated --no-project --with "${WHEEL}" --with pytest \
+            pytest -q -k "not fno" tests/test_package_layers.py tests/test_sampling_propensity.py tests/test_schedule.py tests/test_node_audit.py
+
+      - name: LLM + tokenizers extra wheel smoke test (no torch/scipy/dspy)
+        run: |
+          WHEEL=$(ls /tmp/treepo_release_artifacts/treepo-*.whl)
+          uv run --isolated --no-project --with "${WHEEL}[llm,tokenizers]" --with pytest \
+            pytest -q tests/methods/test_paper1_pure_llm_runtime.py tests/test_llm_clients.py

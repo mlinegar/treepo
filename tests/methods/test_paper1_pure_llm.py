@@ -3271,3 +3271,55 @@ def test_train_f_ctree_summary_exemplars_checkpoint_digest_and_render_prompt_ove
     cal_scores = fam.score_roots_with_f(f=f_art, g=g_art, trees=train_recs[:1])
     assert cal_scores == [5.5]
 
+
+def test_post_stratified_subgroup_contrast_eliminates_count_noise_and_small_domain_fallback() -> None:
+    import math
+    from treepo.dsl import post_stratified_subgroup_contrast, subgroup_contrast_srswor
+
+    rng = np.random.default_rng(42)
+    N = 200
+    groups = np.zeros(N, dtype=int)
+    groups[:50] = 1   # domain A (N_A = 50)
+    groups[50:110] = 2  # domain B (N_B = 60)
+    mask_a = groups == 1
+    mask_b = groups == 2
+
+    # Positive 1..7 outcome levels where un-normalized HT count noise is huge
+    y_true = np.where(mask_a, 5.5, np.where(mask_b, 2.8, 4.0)) + rng.normal(0.0, 0.25, size=N)
+    y_hat = y_true + 0.35 + rng.normal(0.0, 0.15, size=N)
+    truth = float(np.mean(y_true[mask_a]) - np.mean(y_true[mask_b]))
+
+    # 1. Small-domain fallback when 2 <= n_A < 4 under crossfit=True
+    idx_small = np.array([0, 1, 2, 50, 51, 52, 53, 54, 120, 121], dtype=int)
+    res_small = post_stratified_subgroup_contrast(
+        y_hat, mask_a, mask_b, y_true[idx_small], idx_small, power_tune=True, crossfit=True
+    )
+    assert res_small.n_a == 3 and res_small.n_b == 5
+    assert res_small.lambda_a == 0.0
+    assert math.isfinite(res_small.estimate) and res_small.se > 0.0
+
+    # 2. Monte Carlo precision check: post-stratified gold-only & LTFO PPI++ beat un-normalized HT
+    ht_gold_errs = []
+    ps_gold_errs = []
+    ps_ppi_errs = []
+    covered_t = 0
+    n_draws = 120
+    for r in range(n_draws):
+        idx = rng.choice(N, size=50, replace=False)
+        while np.sum(mask_a[idx]) < 2 or np.sum(mask_b[idx]) < 2:
+            idx = rng.choice(N, size=50, replace=False)
+        ht = subgroup_contrast_srswor(y_hat, mask_a, mask_b, y_true[idx], idx)
+        ps = post_stratified_subgroup_contrast(
+            y_hat, mask_a, mask_b, y_true[idx], idx, power_tune=True, crossfit=True, seed=r
+        )
+        ht_gold_errs.append((ht.gold_only_estimate - truth) ** 2)
+        ps_gold_errs.append((ps.gold_only_estimate - truth) ** 2)
+        ps_ppi_errs.append((ps.estimate - truth) ** 2)
+        if ps.ci_t[0] <= truth <= ps.ci_t[1]:
+            covered_t += 1
+
+    assert math.sqrt(np.mean(ps_gold_errs)) < 0.25 * math.sqrt(np.mean(ht_gold_errs))
+    assert np.mean(ps_ppi_errs) < np.mean(ps_gold_errs)
+    assert 0.88 <= (covered_t / n_draws) <= 1.0
+
+

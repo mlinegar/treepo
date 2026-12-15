@@ -15,7 +15,6 @@ from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
-from treepo.common import VALID_SCHEDULES
 from treepo.bench.sketches import (
     make_count_min_adapter,
     make_cpc_adapter,
@@ -35,6 +34,7 @@ from treepo.bench.sketches.adapters.datasketches_cardinality import (
     theta_union_estimate,
 )
 from treepo.bench.sketches.tree_reducer import fold_states
+from treepo.common import VALID_SCHEDULES
 
 
 @dataclass(frozen=True)

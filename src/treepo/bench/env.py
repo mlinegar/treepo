@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 
-
 _CPU_THREAD_ENV_VARS: tuple[str, ...] = (
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",

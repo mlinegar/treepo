@@ -19,8 +19,8 @@ from __future__ import annotations
 
 from typing import Iterable, Sequence
 
-from treepo.common import ScheduleName
 from treepo.bench.sketches.protocol import SketchAdapter
+from treepo.common import ScheduleName
 from treepo.schedule import fold
 
 

@@ -504,7 +504,12 @@ class PreferenceDataset:
         }
 
     def to_hf_dataset_dict(self) -> Any:
-        from datasets import Dataset, DatasetDict
+        try:
+            from datasets import Dataset, DatasetDict
+        except ModuleNotFoundError as exc:
+            raise ModuleNotFoundError(
+                "Hugging Face dataset export requires the `treepo[hf]` extra (package `datasets`)."
+            ) from exc
 
         return DatasetDict(
             {

@@ -20,7 +20,7 @@ areas:
   - id: llm
     status: optional
     package: treepo.llm
-    note: Provider-neutral structured-JSON request/result/usage records are core-light; OpenAI-compatible chat and embedding clients live behind treepo[llm].
+    note: Provider-neutral structured-JSON request/result/usage records and pure-LLM C-Tree g-artifact/RolePromptPolicy builders are core-light; OpenAI-compatible chat and embedding clients live behind treepo[llm].
   - id: manifesto_rile
     status: ready
     package: treepo.tasks.manifesto
@@ -56,7 +56,7 @@ areas:
   - id: dsl_inference
     status: ready
     package: treepo.dsl
-    note: Core-light design-based finite-population inference (SRSWOR difference, PPI++/GREG cross-fit, disagreement-stratified allocation, and moment-equation DSL OLS with FWL fixed effects).
+    note: Core-light design-based finite-population inference (SRSWOR difference, post-stratified two-domain subgroup contrasts, PPI++/GREG cross-fit, disagreement-stratified allocation, and moment-equation DSL OLS/IV with FWL fixed effects).
   - id: chunking
     status: ready
     package: treepo.chunking

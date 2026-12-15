@@ -12,10 +12,9 @@ from typing import Any, Mapping, Sequence
 from treepo.local_law import LawKind, LocalLawAuditRow
 from treepo.schedule import fold, merge_depths
 from treepo.state import TaskState, state_from_value
-from treepo.tree import tree_row_id
 from treepo.statistic import StatisticInfo
 from treepo.tasks.manifesto.rile import clamp_rile
-
+from treepo.tree import tree_row_id
 
 MANIFESTO_POLICY_STATE_KIND = "manifesto_policy"
 

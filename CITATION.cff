@@ -3,13 +3,13 @@ message: "If you use treepo in academic work, please cite this software package.
 title: "treepo: Composable Tree Operators, Local-Law Auditing, and Design-Based Inference"
 type: software
 version: "0.2.0"
-date-released: "2026-12-13"
+date-released: "2026-12-15"
 authors:
   - family-names: Linegar
     given-names: Mitchell
 repository-code: "https://github.com/mlinegar/treepo"
 url: "https://github.com/mlinegar/treepo"
-license-url: "https://polyformproject.org/licenses/noncommercial/2.0.0-pre.2"
+license: "MIT"
 abstract: >-
   treepo is a lightweight scientific Python package for structure-aware lossless
   document partitioning, pure-LLM and neural-operator compression trees

@@ -54,7 +54,6 @@ from treepo.methods._fno_law_state import (
     metadata_law_state_targets,
 )
 from treepo.methods._fno_loss import (
-    SUM_L1,
     SUMMED_TRAINING_LOSSES,
     normalize_training_loss,
     per_row_distribution_loss,

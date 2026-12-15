@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 RILE_MIN = -100.0
 RILE_MAX = 100.0
 RILE_RANGE = RILE_MAX - RILE_MIN

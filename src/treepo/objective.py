@@ -13,7 +13,6 @@ from typing import Any, Mapping
 from treepo.common import finite_float, jsonable, stable_digest
 from treepo.local_law import LawKind
 
-
 OBJECTIVE_SCHEMA_VERSION = "treepo.objective.v1"
 OBJECTIVE_TERM_ROOT = "root"
 OBJECTIVE_TERM_LOCAL_LAW_CORRECTED = "local_law_corrected"

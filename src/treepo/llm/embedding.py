@@ -11,14 +11,14 @@ or from their runtime context.
 
 from __future__ import annotations
 
-from array import array
 import hashlib
 import os
-from pathlib import Path
 import sys
 import threading
-from typing import Any, Callable, List, Optional, Protocol, Sequence, runtime_checkable
 import zlib
+from array import array
+from pathlib import Path
+from typing import Any, Callable, List, Optional, Protocol, Sequence, runtime_checkable
 
 
 @runtime_checkable

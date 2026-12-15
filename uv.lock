@@ -4781,6 +4781,7 @@ all = [
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "tokenizers" },
     { name = "torch" },
 ]
 bench = [
@@ -4804,6 +4805,9 @@ llm = [
 ]
 sketches = [
     { name = "datasketches" },
+]
+tokenizers = [
+    { name = "tokenizers" },
 ]
 torch = [
     { name = "neuraloperator" },
@@ -4829,6 +4833,7 @@ dev = [
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "tokenizers" },
     { name = "torch" },
 ]
 
@@ -4851,11 +4856,13 @@ requires-dist = [
     { name = "scikit-learn", marker = "extra == 'lda'", specifier = ">=1.4" },
     { name = "scipy", marker = "extra == 'all'", specifier = ">=1.10" },
     { name = "scipy", marker = "extra == 'lda'", specifier = ">=1.10" },
+    { name = "tokenizers", marker = "extra == 'all'", specifier = ">=0.20.0" },
+    { name = "tokenizers", marker = "extra == 'tokenizers'", specifier = ">=0.20.0" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.2" },
     { name = "torch", marker = "extra == 'all'", specifier = ">=2.0.0" },
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.0.0" },
 ]
-provides-extras = ["torch", "lda", "hf", "bench", "sketches", "llm", "dspy", "all"]
+provides-extras = ["torch", "lda", "hf", "bench", "sketches", "llm", "tokenizers", "dspy", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -4873,6 +4880,7 @@ dev = [
     { name = "ruff", specifier = ">=0.1.0" },
     { name = "scikit-learn", specifier = ">=1.4" },
     { name = "scipy", specifier = ">=1.10" },
+    { name = "tokenizers", specifier = ">=0.20.0" },
     { name = "torch", specifier = ">=2.0.0" },
 ]
 

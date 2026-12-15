@@ -294,6 +294,7 @@ class FitResult:
         """
         import json
         from pathlib import Path
+
         import numpy as np
 
         rows: list[Mapping[str, Any]] = []

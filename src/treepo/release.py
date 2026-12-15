@@ -17,7 +17,6 @@ from typing import Any, Iterable, Mapping
 
 import yaml
 
-
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = PACKAGE_ROOT / "src" / "treepo"
 INVENTORY_PATH = PACKAGE_ROOT / "inventory.yaml"

@@ -7,14 +7,15 @@ without imposing a training runtime.
 
 from __future__ import annotations
 
-from collections.abc import Mapping as MappingABC, Sequence as SequenceABC
-from dataclasses import asdict, dataclass, field, is_dataclass
 import json
+from collections.abc import Mapping as MappingABC
+from collections.abc import Sequence as SequenceABC
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from treepo.common import jsonable
-from treepo.state import TaskState, make_unit_id, state_from_value, state_to_dict
+from treepo.state import make_unit_id, state_from_value, state_to_dict
 
 
 @dataclass(frozen=True)
